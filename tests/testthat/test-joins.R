@@ -430,3 +430,57 @@ test_that("join composes with filter", {
   expect_equal(nrow(result), 2)
   expect_true(all(result$x > 10))
 })
+
+test_that("sorted keys of different numeric types join on value", {
+  n <- 3000
+  x <- data.frame(k = seq_len(n), a = runif(n))
+  y <- data.frame(k = as.double(seq_len(n) + 1000L), b = runif(n))
+  fx <- tempfile(fileext = ".vtr"); fy <- tempfile(fileext = ".vtr")
+  on.exit(unlink(c(fx, fy)))
+  write_vtr(x, fx, batch_size = 500)
+  write_vtr(y, fy, batch_size = 500)
+
+  got <- tbl(fx) |> inner_join(tbl(fy), by = "k") |> collect()
+  want <- merge(x, y, by = "k")
+  expect_equal(nrow(got), nrow(want))
+  expect_equal(got$b[order(got$k)], want$b[order(want$k)])
+
+  got <- tbl(fy) |> inner_join(tbl(fx), by = "k") |> collect()
+  expect_equal(nrow(got), nrow(want))
+
+  got <- tbl(fx) |> left_join(tbl(fy), by = "k") |> collect()
+  expect_equal(sum(!is.na(got$b)), nrow(want))
+  got <- tbl(fx) |> full_join(tbl(fy), by = "k") |> collect()
+  expect_equal(nrow(got), n + 1000)
+  expect_equal(nrow(tbl(fx) |> semi_join(tbl(fy), by = "k") |> collect()), nrow(want))
+  expect_equal(nrow(tbl(fx) |> anti_join(tbl(fy), by = "k") |> collect()), 1000)
+})
+
+test_that("a key with many rows on both sides joins past the output batch size", {
+  set.seed(21)
+  x <- data.frame(k = c(rep(1L, 300), 2L, NA, 5L, sample(3:4, 50, TRUE)),
+                  i = seq_len(353))
+  y <- data.frame(k = c(rep(1L, 400), 3L, 3L, NA, 9L), j = seq_len(404))
+  fx <- tempfile(fileext = ".vtr"); fy <- tempfile(fileext = ".vtr")
+  on.exit(unlink(c(fx, fy)))
+  write_vtr(x, fx); write_vtr(y, fy)
+  ord <- function(d) {
+    d <- data.frame(k = as.numeric(d$k), i = as.numeric(d$i), j = as.numeric(d$j))
+    d <- d[order(d$i, d$j, na.last = TRUE), ]
+    rownames(d) <- NULL
+    d
+  }
+  joins <- list(inner = inner_join, left = left_join, full = full_join)
+  for (kind in names(joins)) {
+    got <- as.data.frame(collect(joins[[kind]](tbl(fx), tbl(fy), by = "k")))
+    ref <- merge(x, y, by = "k", all.x = kind != "inner", all.y = kind == "full")
+    expect_gt(nrow(got), 65536)
+    expect_equal(ord(got), ord(ref), info = kind)
+  }
+  inner <- collect(inner_join(tbl(fx), tbl(fy), by = "k"))
+  expect_false(is.unsorted(inner$i))
+  expect_equal(nrow(collect(semi_join(tbl(fx), tbl(fy), by = "k"))),
+               sum(x$k %in% y$k))
+  expect_equal(nrow(collect(anti_join(tbl(fx), tbl(fy), by = "k"))),
+               sum(!x$k %in% y$k))
+})

@@ -89,6 +89,22 @@ void vec_validity_copy_bits(uint8_t *dst, int64_t dst_off,
    If sel is NULL, copies all rows 0..n-1 (where n = src->length). */
 VecArray vec_array_gather(const VecArray *src, const int32_t *sel, int32_t sel_n);
 
+/* Rows per parallel task over vec_array_gather_range. A multiple of 8, so
+   tasks write disjoint validity bytes. */
+#define VEC_GATHER_BLOCK 8192
+
+/* dst[i] = src[idx[i]] for i in [lo, hi), values and validity, for a
+   fixed-width column; a negative index gives NA. dst comes from
+   vec_array_alloc and lo is a multiple of 8, so ranges that start on
+   VEC_GATHER_BLOCK boundaries can be filled concurrently. */
+void vec_array_gather_range(VecArray *dst, const VecArray *src,
+                            const int64_t *idx, int64_t lo, int64_t hi);
+
+/* New string array of n rows, row i holding src[idx[i]]; a negative index
+   gives NA. */
+VecArray vec_array_gather_strings(const VecArray *src, const int64_t *idx,
+                                  int64_t n);
+
 /* Convert a double to int64 without undefined behaviour on NaN or an
    out-of-range magnitude (a raw (int64_t) cast of those is UB / a UBSan trap).
    Saturates to the int64 range; callers that use the result as a string/sequence

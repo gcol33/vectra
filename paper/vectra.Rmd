@@ -1,21 +1,8 @@
 ---
-title: "vectra: Larger-than-Memory Tabular and Spatial Analysis in R"
-date: "2026-09-28"
+title: "vectra: Streaming Larger-than-Memory Tables into R"
+date: "2026-11-12"
 abstract: >
-  Many analyses in ecology and other data-rich fields start from tables that
-  do not fit in the memory of the computer running R, and end with a model or
-  summary small enough to inspect. The \CRANpkg{vectra} package connects the
-  two within R. It combines a pull-based columnar query engine written in C,
-  a compressed on-disk format with per-row-group statistics, streaming spatial
-  operations built on GEOS, and interfaces that pass query results to R
-  functions and model-fitting routines one batch or one partition at a time.
-  This paper describes how the engine executes a query and states, for each
-  class of operation, what it holds in memory and what it writes to disk. It
-  then measures elapsed time, peak memory, and temporary disk use against
-  \CRANpkg{arrow}, \CRANpkg{duckdb}, and \CRANpkg{data.table} as workloads
-  grow. A case study follows 401 million European vascular-plant occurrence
-  records from GBIF through cleaning, a join to climate data, and per-region
-  models of how geographical range size relates to climatic niche breadth.
+  ABSTRACT_PLACEHOLDER
 draft: true
 author:
   - name: Gilles Colling
@@ -47,419 +34,385 @@ source("scripts/results.R")   # loads the measured results; defines B(), fmt()
 
 # Introduction {#sec:intro}
 
-Occurrence records, vegetation plots, telemetry fixes, and remote-sensing
-extracts share a practical property: the raw table is large, the analytical
-result is small, and most of the work between them is filtering, joining,
-grouping, and reshaping. A European extract of vascular-plant records from
-the Global Biodiversity Information Facility [GBIF, @gbif2026snapshot] holds
-about 400 million rows. Loaded as an R data frame with a dozen columns it
-would need more than 30 GB of memory, while the species-level table that a
-macroecological model uses has a few tens of thousands of rows. The question
-for the analyst is how to get from one to the other on the computer at hand.
+Many analyses in R start from a table that is larger than the memory of the
+computer and end in a result that is small. An ecologist who relates the range
+sizes of plant species to climate starts from occurrence records and ends with
+one row per species. The October 2026 snapshot of the Global Biodiversity
+Information Facility [GBIF, @gbif2026snapshot] holds
+`r fmt(CS$snapshot_rows / 1e9, 1)` billion occurrence records in 288 GB of
+Parquet files [@parquet], and the species table for European vascular plants
+that Section \@ref(sec:case) derives from it has
+`r fmt(CS$n_species, 0)` rows. Vegetation plots, telemetry fixes, sensor logs
+and remote-sensing extracts lead to analyses of the same shape. Most of the
+work lies between the file and the result, and it consists of filtering,
+joining, grouping and reshaping rows that cannot all be held at once.
 
-R offers several answers, each covering part of this path. \CRANpkg{data.table}
-[@datatable] makes in-memory manipulation fast and memory-frugal, but the
-table has to fit in memory. \CRANpkg{arrow} [@arrow] and \CRANpkg{duckdb}
-[@duckdb; @raasveldt2019duckdb] bring columnar query engines to R. Both accept
-\CRANpkg{dplyr} verbs [@dplyr], through arrow's own bindings and through
-\CRANpkg{dbplyr} [@dbplyr] or \CRANpkg{duckplyr} [@duckplyr]. Both read
-Parquet files [@parquet] larger than memory, and DuckDB spills sorts,
-aggregations, and joins to disk. Earlier packages such as \CRANpkg{ff}
-[@ff], \CRANpkg{bigmemory} [@bigmemory], and \CRANpkg{disk.frame}
-[@diskframe] provide file-backed vectors and chunked data frames.
-\CRANpkg{biglm} [@biglm] fits linear and generalised linear models in
-bounded memory from data supplied in chunks. For spatial data,
-\CRANpkg{sf} [@sf] and \CRANpkg{terra} [@terra] are the standard vector and
-raster tools. Both assume that the working layer, or at least the part of it
-being processed, is in memory.
+Such an analysis can run in a fixed amount of memory if the table stays on
+disk and passes through memory in pieces. Each piece is read, transformed and
+released before the next one is read, so memory use follows the size of a
+piece and not the size of the table. Three things complicate this. Some
+operations cannot work on one piece at a time: a sort, a join or a grouped
+summary has to keep rows it has already seen. The result of a query can
+itself be too large for a data frame. And the steps that follow in R, such as
+a model fit or a function applied to each group, expect their data in memory.
 
-The gaps sit at the joins between these tools. A query engine returns its
-result to R in one piece, so an analysis whose next step is an R function
-(a model fit, a custom summary, a per-group computation) either collects a
-result that may itself be too large, or writes glue code that pages through
-the result. Spatial operations on hundreds of millions of points leave the
-query engine for a spatial package that holds its input in memory. And the
-memory an analysis needs is rarely stated per operation, so users find out
-whether a pipeline fits by running it.
+Several R packages address parts of this task. For tables that fit in memory,
+\CRANpkg{data.table} [@datatable] and \CRANpkg{dplyr} [@dplyr] manipulate data
+frames quickly. For larger tables, \CRANpkg{arrow} [@arrow] and
+\CRANpkg{duckdb} [@duckdb; @raasveldt2019duckdb] bring columnar query engines
+to R. Both accept \CRANpkg{dplyr} verbs, arrow through its own bindings and
+DuckDB through \CRANpkg{dbplyr} [@dbplyr] or \CRANpkg{duckplyr} [@duckplyr].
+Both read Parquet files larger than memory in batches, and DuckDB writes the
+intermediate state of sorts, aggregations and joins to disk when it reaches a
+memory limit [@kuiper2024hashagg; @kuiper2025hashjoin]. Both return a query
+result to R as a data frame and can also deliver it in chunks, arrow through
+record-batch readers and DuckDB through `DBI::dbFetch()` with a row count.
 
-\CRANpkg{vectra} [@vectra] addresses these gaps from inside R. It is an R
-extension with a query engine written in C11, reached through R's `.Call()`
-interface [@rext]. It provides dplyr-style verbs over a lazy query plan, a
-compressed columnar file format (`.vtr`), streaming readers for CSV, SQLite,
-and GeoTIFF, geometry operations on the GEOS C API [@geos] supplied by
-\CRANpkg{libgeos} [@libgeos], and interfaces that hand a query result to R
-one batch (`collect_chunked()`, `chunk_feeder()`) or one on-disk partition
-(`offload()`, `group_map()`) at a time. The package has been on CRAN since
-2026, and \CRANpkg{taxify} [@taxify] depends on it.
+Other packages keep the data on disk behind R objects. \CRANpkg{ff} [@ff] and
+\CRANpkg{bigmemory} [@bigmemory] provide file-backed vectors and matrices, and
+\CRANpkg{disk.frame} [@diskframe] splits a data frame into chunk files. For
+model fitting, \CRANpkg{biglm} [@biglm] fits linear and generalised linear
+models from data that the user supplies in chunks through a function. For
+spatial data, \CRANpkg{sf} [@sf] and \CRANpkg{terra} [@terra] are the standard
+vector and raster packages, and \pkg{sf} holds the layers of an operation in
+memory.
 
-This paper makes three contributions:
+These packages cover the steps of the task, and connecting the steps is left
+to the user. A query result that is too large to collect has to be fetched in
+chunks by hand before it reaches a model. `biglm::bigglm()` needs a function
+that restarts the stream of chunks for every iteration of the fit. A function
+that needs all rows of one group at once, such as a model per region, requires
+the table to be split on disk first. Tagging several hundred million points
+with the polygon that contains them means leaving the query engine for a
+spatial package that loads the points. Each connection is a place where the
+table, or a large part of it, can end up in memory.
 
-1. **A computational design.** It shows how lazy tabular queries, streaming
-   spatial operations, and incremental or partitioned model fitting connect
-   through three mechanisms: batches, disk-backed intermediate results, and
-   partitions (Sections \@ref(sec:example) and \@ref(sec:design)).
-2. **An account of resource use.** For each class of operation it states
-   what is held in memory, what spills to disk, and which quantity of the
-   data (input rows, distinct groups, build-side rows, partition size, result
-   size) sets the peak (Section \@ref(sec:memory)).
-3. **An evaluation and a worked analysis.** It measures these claims against
-   arrow, DuckDB, and data.table on a machine with 8 GB of memory
-   (Section \@ref(sec:eval)). It then carries 401 million GBIF records through
-   to a fitted macroecological model and reports the scientific result
-   alongside its computational cost (Section \@ref(sec:case)).
+\CRANpkg{vectra} [@vectra] is built around one idea: a table on disk is
+streamed through memory in batches, from the file to wherever the analysis
+ends. The package makes two contributions. First, a query engine written in C
+runs dplyr-style verbs on files larger than memory. Every operation that has
+to keep rows draws on one memory budget, which the user sets, and writes to
+temporary files when the budget is used up (Section \@ref(sec:design)).
+Second, the stream can end in R in other ways than a data frame. It can be
+written to a file, passed batch by batch to an R function, replayed for each
+iteration of a model fit, or split on disk into partitions that are read into
+R one at a time (Section \@ref(sec:sinks)). Spatial joins run on the same
+stream. vectra reads Parquet, CSV, SQLite and GeoTIFF files and its own
+columnar format, installs without system libraries, and has been on CRAN
+since April 2026.
 
-Section \@ref(sec:discussion) discusses which workloads the measurements
-support using vectra for, where its semantics and resource bounds stop, and
-what its storage and dependency choices imply.
+Section \@ref(sec:example) shows a first query. Section \@ref(sec:eval)
+measures elapsed time and peak memory against arrow, DuckDB, data.table and
+sf under a memory limit of 8 GB. Section \@ref(sec:case) takes the GBIF
+snapshot to models of range size fitted per European region, and Section
+\@ref(sec:discussion) discusses when vectra is the appropriate tool and where
+its limits are.
 
-# A working analysis with vectra {#sec:example}
+# A first query {#sec:example}
 
-The example below is a condensed form of the case study in
-Section \@ref(sec:case). It starts from a `.vtr` file of occurrence records,
-attaches a climate value to each record through a grid-cell key, reduces the
-records to one row per species and cell, and fits a model per European
-region. File names are shortened; the complete scripts are in the
-supplementary material.
-
-```{r example, echo = TRUE, eval = FALSE}
-library(vectra)
-
-# 1. Open the records lazily. Nothing is read yet.
-rec <- tbl("records.vtr")
-
-# 2. Describe the cleaning step. Verbs build a plan; still nothing is read.
-clean <- rec |>
-  filter(occurrencestatus == "PRESENT", taxonrank == "SPECIES",
-         is.na(unc) | unc <= 10000, year >= 1950) |>
-  mutate(cell = floor((72 - lat) * 6) * 420 + floor((lon + 25) * 6)) |>
-  select(specieskey, cell, datasetkey)
-
-# 3. Execute: the plan runs batch by batch and the result streams to disk.
-write_vtr(clean, "clean.vtr")
-
-# 4. A second pipeline: one row per species and grid cell, joined to a
-#    small table of cell attributes (climate, region, area).
-tbl("clean.vtr") |>
-  group_by(specieskey, cell) |>
-  summarise(n = n(), n_ds = n_distinct(datasetkey)) |>
-  inner_join(tbl("cells.vtr"), by = "cell") |>
-  write_vtr("occ_env.vtr")
-
-# 5. Split the occupancy table on disk by region, then run arbitrary R on
-#    each region's shard, which is read into memory on its own.
-p <- offload(tbl("occ_env.vtr"), by = "region")
-fits <- group_modify(p, function(d, region) fit_one(species_table(d)))
-```
-
-Three things about this code matter for what follows. First, the verbs do
-not compute anything. `tbl()` returns a `vectra_node`, a reference to a plan
-tree held in C, and every verb wraps that tree in a new node. Computation
-happens only at a *terminal* operation, which pulls data through the plan:
-`collect()` returns a data frame, `write_vtr()`, `write_csv()`, and
-`write_sqlite()` stream to a file, `collect_chunked()` folds an R function
-over the batches, `chunk_feeder()` exposes the result as a resettable
-generator, and `offload()` materialises the result to disk as a replayable
-node or a set of partitions. A node is consumed by the terminal operation
-that runs it, so a plan that will be read twice is either rebuilt or
-offloaded.
-
-Second, `explain()` prints the optimised plan without running it, so the
-memory a pipeline needs can be read before it runs. Section
-\@ref(sec:design) follows one plan in detail.
-
-Third, the example never holds the record table in R. Steps 3 and 4 write
-their results to disk, and step 5 reads one region's shard at a time. The
-largest object in R memory is one shard of the occupancy table, which is
-orders of magnitude smaller than the record table.
-<!-- TODO(case study): give the largest shard's row count once 05_models.R has run. -->
-
-# Execution and storage design {#sec:design}
-
-## Plans, batches, and pull-based execution
-
-A vectra plan is a tree of nodes. Each node implements a `next_batch()`
-function and a destructor, following the iterator model of query evaluation
-[@graefe1994volcano]. A terminal operation calls `next_batch()` on the root.
-The root calls its child, and so on down to a scan, which reads one row group
-from its source and returns it as a *batch*. The batch then passes back up
-the tree, transformed at each node. Batches are columnar. Each column is a
-typed array (64-bit integer, double, logical, or string) with a validity
-bitmap for missing values, and whole columns are processed at a time rather
-than one row at a time [@boncz2005monetdb]. A filter does not copy the rows
-it keeps. It attaches a *selection vector* of row indices to the batch,
-which downstream nodes read through. The batch size is set by the source:
-the row-group size of a `.vtr` file (131,072 rows by default), 65,536 rows
-for CSV and SQLite scans, and 256 raster rows for GeoTIFF scans.
-
-Expressions in `filter()`, `mutate()`, and `summarise()` are captured in R,
-serialised into a small expression tree, and evaluated in C. This covers
-arithmetic, comparison and logical operators, `%in%`, `if_else()`,
-`case_when()`, `coalesce()`, date-time components, string functions
-(including regular expressions and edit distances), and geometry predicates
-and measures (`st_area()`, `st_intersects()`, and others) computed with GEOS
-on a hex-encoded well-known-binary (WKB) geometry column. Expensive per-row
-operations such as regular expressions, string distances, and geometry
-predicates run in parallel with OpenMP once a batch passes a size threshold.
-A function the engine does not know is an error, not a silent fallback to R.
-
-The verbs are S3 methods on `vectra_node` for generics that vectra defines
-itself. vectra is not a dplyr backend and does not import dplyr. Column
-selection (`select()`, `rename()`, `relocate()`, `across()`) goes through
-\CRANpkg{tidyselect} [@tidyselect], and argument capture through
-\CRANpkg{rlang} [@rlang].
-
-## The optimiser
-
-Before execution, two rewrites run over the plan. *Predicate pushdown*
-attaches a filter that sits directly above a `.vtr` scan to the scan itself.
-The scan can then skip whole row groups in three ways. It can use a hash
-index (a `.vtri` sidecar file) for equality and `%in%` predicates. It can
-binary-search a column recorded as sorted. And it can use per-row-group
-minimum, maximum, and null-count statistics, which are a form of zone map
-[@moerkotte1998sma]. *Column pruning* walks the tree from the root and marks
-the columns each node needs, so that a `.vtr` scan decodes only those. The
-optimiser also inserts hidden projections for nested aggregate expressions
-such as `mean(x * y)`.
-
-Both rewrites are local. Pushdown applies only to a filter immediately above
-a scan. A filter placed after a `mutate()`, or above a `bind_rows()` of
-several files, is evaluated row by row on every batch. Column pruning stops
-at a `mutate()`, because the projection it creates passes every existing
-column through. Section \@ref(sec:eval) measures what these limits cost.
-
-## Following one query
-
-```{r plan-setup, include = FALSE}
+```{r example-setup, include = FALSE}
 library(vectra)
 set.seed(1)
-f_obs <- tempfile(fileext = ".vtr"); f_site <- tempfile(fileext = ".vtr")
-obs <- data.frame(site = sample(sprintf("S%03d", 1:200), 2e5, TRUE),
-                  species = sample(sprintf("sp%04d", 1:500), 2e5, TRUE),
-                  year = sample(1990:2024, 2e5, TRUE), cover = runif(2e5, 0, 100),
-                  observer = sample(letters, 2e5, TRUE), flag = runif(2e5))
+n <- 2e5
+obs <- data.frame(site = sample(sprintf("S%03d", 1:200), n, TRUE),
+                  species = sample(sprintf("sp%04d", 1:500), n, TRUE),
+                  year = sample(1990:2024, n, TRUE),
+                  cover = round(runif(n, 0, 100), 1),
+                  observer = sample(letters, n, TRUE))
 obs <- obs[order(obs$year), ]
+sites <- data.frame(site = sprintf("S%03d", 1:200),
+                    region = sample(c("N", "S", "E", "W"), 200, TRUE))
+f_obs <- tempfile(fileext = ".vtr"); f_site <- tempfile(fileext = ".vtr")
 write_vtr(obs, f_obs, batch_size = 20000)
-write_vtr(data.frame(site = sprintf("S%03d", 1:200),
-                     region = sample(c("N", "S", "E", "W"), 200, TRUE)), f_site)
+write_vtr(sites, f_site)
 ```
 
-Consider a table of plot observations stored in ten row groups, sorted by
-year, and a small table of site attributes. The query keeps the observations
-from 2015 onward, attaches each site's region, and computes mean cover per
-region and species:
+The examples in this section and in Section \@ref(sec:sinks) use a simulated
+table of vegetation records. Each of its 200,000 rows gives the cover of one
+species at one site in one year, and a second table assigns each of the 200
+sites to a region. Both tables are small so that the code runs in seconds.
+The same code applies unchanged to files larger than memory, because none of
+it loads a table. The records are stored in a `.vtr` file, vectra's columnar
+format, in ten blocks of 20,000 rows sorted by year.
+
+A query starts from a file and is described with verbs:
 
 ```{r plan, echo = TRUE}
+library(vectra)
 q <- tbl(f_obs) |>
   filter(year >= 2015) |>
-  select(site, species, cover) |>
-  left_join(tbl(f_site), by = "site") |>
-  group_by(region, species) |>
+  group_by(species) |>
   summarise(n = n(), mean_cover = mean(cover))
+```
+
+Nothing has been read at this point. `tbl()` returns a reference to a query
+plan, and each verb extends the plan. `explain()` prints the plan that will
+run:
+
+```{r explain, echo = TRUE}
 explain(q)
 ```
 
-Reading the plan from the leaves upwards shows where work and memory go. The
-observation scan reads 4 of its 6 columns (`year` for the filter and the
-three selected columns) and carries the pushed-down predicate. Because the
-file is sorted by year, the row-group statistics exclude row groups that end
-before 2015 without reading them (the annotation `tdc stats` marks a scan
-that has these statistics). The filter and projection stream: each
-batch passes through and is released. The join's right-hand (*build*) side,
-200 sites, is read into a hash table before the first observation batch
-arrives. The observations are the *probe* side and stream past it. The
-grouped aggregation is preceded by a sort node that the engine inserts
-itself: every grouped `summarise()` sorts its input by the grouping keys and
-then aggregates one group at a time. This makes the number of groups
-irrelevant to memory, at the cost of sorting even when there are only a few
-groups (Section \@ref(sec:memory)).
+The plan is read from the bottom. The scan reads 3 of the 5 columns, because
+the query uses neither `site` nor `observer`. It also carries the filter on
+`year`. Each block of the file stores the minimum and maximum of every column
+(the statistics that `tdc stats` refers to), and the scan skips the blocks
+whose years all lie before 2015. The remaining blocks pass through the filter
+one at a time. The grouped summary is the only node that keeps anything
+between blocks, a running count and sum for each species.
 
-## The `.vtr` format
+A plan runs when a function asks for its result. `collect()` returns the
+result as a data frame:
 
-A `.vtr` file is a sequence of row groups. Each column of each row group is
-stored as one self-describing compressed block, written by the \pkg{tdc}
-codec library [@tdc] that is vendored into the package. The file ends with an
-index of row groups that records each block's offset, size, and statistics
-(minimum, maximum, null count), followed by a 24-byte trailer holding a
-64-bit digest of the file's bytes. A scan reads the index once, then reads
-only the blocks of the columns and row groups it needs. By default each block
-is byte-shuffled and LZ-compressed. With `compress = "small"` the writer
-trial-encodes each block with several models (delta, dictionary, sparse,
-floating-point prediction) and entropy coders and keeps the smallest. String columns are dictionary-encoded, so
-`collect()` creates each distinct string once rather than once per row.
-Dates, date-times with their time zone, and factors with their levels round
-trip through column annotations.
-
-Stores can grow without being rewritten. `append_vtr()` adds row groups, or
-columns, after the existing data and rewrites only the index and trailer, so
-building a store by repeated appends costs time linear in the rows written.
-`delete_vtr()` records deleted rows in a sidecar tombstone file.
-`create_index()` builds a hash index with one entry per distinct key and row
-group. The index is stamped with the store's row count and digest, so an
-index left over from a replaced store is ignored rather than used to prune
-row groups that no longer match.
-
-## Where results go
-
-Table \@ref(tab:sinks-tab) lists the ways a query result leaves the engine. The
-distinction that matters for memory is whether the result is materialised in
-R as a whole, in pieces, or not at all.
-
-```{r sinks-tab}
-sinks <- data.frame(
-  Interface = c("collect(), collect(), pull()", "write_vtr(), write_csv(), write_sqlite(), write_tiff()",
-                "collect_chunked(x, f, .init)", "chunk_feeder(source)",
-                "offload(x)", "offload(x, by = key)", "group_map(), group_modify()"),
-  `Result in R` = c("whole result", "none", "one batch + accumulator", "one batch",
-                    "none (spilled to .vtr)", "none (one .vtr run set per key)",
-                    "one partition at a time"),
-  `Typical use` = c("small results: summaries, subsets", "large results, format conversion",
-                    "one-pass reductions: counts, X'X and X'y", "iterative fits: biglm::bigglm()",
-                    "replay a prepared query across passes", "localise within-group dependence",
-                    "per-group models or custom code"),
-  check.names = FALSE)
-ktab(sinks, "Terminal operations and what each holds in R memory.", widths = c("5.2cm", "3.6cm", "5.2cm"))
+```{r collect, echo = TRUE}
+res <- collect(q)
+head(res, 3)
 ```
 
-`collect_chunked()` is a left fold: it calls `f(acc, chunk)` on each batch
-in turn, so any reduction with a bounded accumulator (a count, a histogram,
-sufficient statistics) runs in one pass. With a `combine` function it also
-folds a partition shard by shard and merges the results. `chunk_feeder()`
-follows the `data(reset)` protocol of `biglm::bigglm()`. The model can
-therefore drive the iteration itself and re-read the data on each pass of
-iteratively reweighted least squares [@mccullagh1989glm; @miller1992].
-Because a plan is consumed when it runs, `chunk_feeder()` takes either a
-function that rebuilds the plan or an offloaded node. `offload(x)` writes the
-result of `x` to a temporary `.vtr` file once and returns a node that replays
-it, so each model pass reads the prepared columns instead of re-running the
-upstream joins. `offload(x, by = key)` writes one set of run files per key
-value, per value range, or per hash bucket. `group_map()` then reads each
-shard into a data frame and calls an arbitrary R function on it.
+The result has `r nrow(res)` rows, one per species, and it is the only part
+of the computation that R holds. A plan can be run once. A second query on
+the same file starts again from `tbl()`.
 
-## Spatial operations
+# Streaming execution within a memory budget {#sec:design}
 
-vectra has no geometry type. A geometry travels as a hex-encoded WKB string
-in an ordinary column, and point data may instead be given as two coordinate
-columns. The streaming spatial verbs, `spatial_join()`, `spatial_filter()`,
-`spatial_clip()`, and `spatial_map()` among others, differ from the tabular
-verbs in one respect: they execute when called. Each pulls its input batch
-by batch, processes the batch, buffers the output in R, and writes it to
-temporary `.vtr` run files once the buffer passes one eighth of the memory
-budget. It then returns a lazy node over those files. For recognised
-predicates on planar coordinates, `spatial_join()` and `spatial_filter()`
-parse the resident right-hand layer once into GEOS prepared geometries
-indexed by an STR tree. Each batch is then tested in C, in parallel, without
-converting it to an \pkg{sf} object. Other predicates, and geographic
-coordinates with spherical geometry enabled, fall back to calling
-`sf::st_join()` on each decoded batch. When both layers are too large to hold
-in memory, `spatial_join(partition = grid(cellsize))` bins both layers to a
-regular grid and joins one cell at a time. Raster data enter as tables
-(`tbl_tiff()` yields one row per pixel), through point extraction
-(`tiff_extract_points()`), or through the tiled `.vec` raster format with
-strip-wise `zonal()`, `focal()`, `terrain()`, and `warp()`. The spatial verbs
-need \pkg{sf} for CRS handling and for the fallback path, so \pkg{sf} is a
-suggested dependency that becomes a requirement as soon as they are used.
+This section describes how vectra executes a plan and what determines the
+memory a query uses. The user-facing rule is short. Operations that treat each
+row on its own need memory for one batch. Operations that have to keep rows
+share one budget and use the disk beyond it. Only the functions that return
+data to R need memory in proportion to what they return.
 
-# Memory requirements of analytical operations {#sec:memory}
+## Batches and plans
 
-Every operation in a vectra plan belongs to one of six classes, according to
-what it must retain between batches (Table \@ref(tab:memclass-tab)). All
-buffering subsystems derive their limit from a single budget, `vectra_mem()`.
-It is set with `options(vectra.memory = "4GB")` and defaults to half of the
-physical memory.
+A plan is a tree of nodes, and data move through it in batches. A batch holds
+the values of a block of rows, by default 131,072, column by column. When a
+function asks for the result of a plan, the node at the top asks the node
+below it for a batch, that node asks the next, and so on down to a scan,
+which reads one block from its file. The batch then travels back up, and each
+node transforms it. This pull-based design follows the iterator model of
+query evaluation [@graefe1994volcano], applied to whole columns of a batch
+at a time instead of single rows [@boncz2005monetdb]. A filter does not copy
+the rows it keeps. It attaches a list of their positions to the batch, and
+the nodes above read through that list.
+
+The verbs are S3 methods for generics that vectra defines, on objects of class
+`vectra_node`. We chose to implement the verbs in the package instead of
+writing a dplyr backend, so that vectra does not depend on dplyr and each
+verb maps to one node of the engine. Column selection uses
+\CRANpkg{tidyselect} [@tidyselect] and argument capture uses \CRANpkg{rlang}
+[@rlang], so selection helpers and injection with `!!` and `{{ }}` behave as
+they do in dplyr. The expressions inside `filter()`, `mutate()` and
+`summarise()` are translated into an expression tree and evaluated in C. The
+translation covers arithmetic, comparisons, `if_else()` and `case_when()`,
+mathematical and date-time functions, string functions including regular
+expressions and edit distances, and geometry functions such as `st_area()`
+and `st_intersects()`. A function the engine does not implement raises an
+error when the verb is called, before any data are read.
+
+## Operations that keep rows
+
+A filter, a `mutate()` or a `select()` handles each batch independently and
+releases it, so a plan made only of such nodes uses memory for one batch
+however many rows pass through it. Sorting, joining and grouping are
+different, because their output depends on rows from many batches. Table
+\@ref(tab:memclass-tab) groups the operations by what they keep.
 
 ```{r memclass-tab}
 mc <- data.frame(
-  Class = c("Streaming", "Bounded by output parameter", "Budgeted, spills to disk",
-            "Partitioned", "Resident comparison side", "Materialised in R"),
-  Operations = c("scans; filter(), select(), mutate(), slice_head(); bind_rows(); write_*(); collect_chunked(); chunk_feeder()",
-                 "slice_min() / slice_max() with with_ties = FALSE",
-                 "arrange(); grouped summarise() incl. median() and n_distinct(); window functions; hash joins; interval and fuzzy joins; index builds",
-                 "offload(by =); group_map(); spatial_dissolve(); spatial_join(partition = grid())",
-                 "spatial_join(), spatial_filter(), spatial_clip() against an sf layer; materialize() blocks",
-                 "collect(), collect(), pull(); fallbacks: slice_tail(), reframe(), ties in slice_min()"),
-  `Peak memory set by` = c("one batch (row-group size x columns)",
-                           "k rows",
-                           "vectra_mem() for the buffered state, plus one batch",
-                           "one shard (the largest partition), or the routing buffer",
-                           "the resident layer + one batch + output buffer (vectra_mem()/8)",
-                           "the size of the result"),
+  `What the operation keeps` = c("Nothing between batches", "Rows or groups, within the budget",
+                                 "One layer of a spatial join", "The result, in R"),
+  Operations = c("scans; filter(), select(), mutate(), bind_rows(); writing to a file; passing batches to an R function",
+                 "arrange(); grouped summarise(); joins; window functions; building an index",
+                 "spatial_join(), spatial_filter(), spatial_clip() against a layer held in memory",
+                 "collect(), pull(); reading one partition with group_map()"),
+  `Peak memory set by` = c("one batch",
+                           "the memory budget, plus one batch",
+                           "that layer, plus one batch",
+                           "the size of the result or of the partition"),
   check.names = FALSE)
-ktab(mc, "Classes of operation by the state they retain between batches.", widths = c("2.6cm", "7cm", "4.4cm"))
+ktab(mc, "Operations by what they keep in memory while a plan runs.", widths = c("3.6cm", "6.6cm", "3.8cm"))
 ```
 
-**Streaming operations** retain nothing between batches, so their memory is
-one batch regardless of how many rows pass through. A pipeline built only
-from these, and ending in a file sink or a bounded fold, runs on any input
-that fits on disk.
+All operations of the second kind draw on one memory budget. It is set with
+`options(vectra.memory = "4GB")` and defaults to half of the physical memory.
+The budget belongs to the query, not to each operation. When a plan is
+built, its sorts, joins and aggregations register with a shared pool of that
+size. Before one of them takes in a batch, it reserves the bytes the batch
+will occupy. If the pool refuses the reservation, the operation moves the
+rows it holds to temporary files and continues. Each operation is guaranteed
+a small share of the pool, a quarter of the budget divided by the number of
+registered operations, so that none of them is starved by another. The rest
+goes to whichever operation asks first.
 
-**Operations bounded by an output parameter.** `slice_min(x, n = k,
-with_ties = FALSE)` keeps a heap of the `k` best rows, so its state grows
-with `k`, not with the input.
+What happens beyond the budget depends on the operation.
 
-**Budgeted operations** must see all input before producing some output. In
-vectra they accumulate state up to `vectra_mem()` and then spill.
-
-- `arrange()` is an external merge sort [@knuth1998taocp3]. It accumulates
-  rows in column builders until their estimated size passes the budget,
-  sorts them, and writes a sorted run. At the end it merges the runs with a
-  heap. The number of runs merged at once is capped (at most 64), and is
-  sized from the measured row width so that the merge buffers stay within
-  half the budget. More runs are merged in several passes.
-- A grouped `summarise()` always goes through this sort, then aggregates one
-  group at a time. Memory therefore does not depend on the number of groups,
-  unlike a hash aggregation. `median()` and `n_distinct()` need every value
-  of a group and spill a single large group to disk as well.
-- Hash joins build the right-hand table in memory and stream the left. If
-  the build side exceeds the budget, both sides are hash-partitioned into 64
-  run files and joined one partition at a time, as in a Grace hash join
+- `arrange()` is an external merge sort [@knuth1998taocp3]. It collects rows
+  until a reservation is refused, sorts them, and writes them out as a sorted
+  run. At the end it merges the runs. The number of runs merged at once is
+  chosen so that the merge also fits in the budget, and more runs are merged
+  in several passes.
+- A join reads its right-hand table into a hash table and streams the
+  left-hand table past it. If the right-hand table does not fit, both tables
+  are split by a hash of the join key into 64 partitions on disk, and the
+  partitions are joined one after another, as in a Grace hash join
   [@kitsuregawa1983grace; @shapiro1986join]. A partition that is still too
-  large is split again with a different hash, up to three levels. A
-  partition that cannot be split, because a single key value is too frequent,
-  is joined by a block-nested loop over budget-sized blocks.
-- Grouped window functions sort by group and row order and process one
-  group at a time, so they hold the largest group. Ungrouped windows stream
-  in one pass, after a sort when the function needs an ordering (ranks,
-  `lead()`). Interval joins sort both sides and sweep them, holding only the
-  intervals open at the current position.
+  large is split again.
+- A grouped `summarise()` keeps one set of running values per group in hash
+  tables. If the groups outgrow the budget, the tables stop accepting new
+  groups. Rows of groups already in the tables are still added to them, and
+  the other rows are split into partitions on disk and aggregated afterwards.
+  `median()` and `n_distinct()` need every value of a group, so for them the
+  input is sorted by group first, and a single large group goes to disk as
+  well.
+- Window functions on groups sort by group and handle one group at a time.
+  Window functions on the whole table run in one pass, after a sort when the
+  function needs an order.
 
-In this class the budget, not the data, sets the peak. Two qualifications
-apply. The budget bounds the engine's *estimate* of its buffered state. The
-sort that follows accumulation also needs working space, so peak process
-memory can exceed the budget (Section \@ref(sec:eval) measures by how much).
-And operations that spill trade memory for disk traffic: a sort that spills
-reads and writes its input at least once more.
+The budget covers what these operations allocate. It does not cover the
+batch in transit, the decoding of a block, or R's own memory, so the peak
+memory of the process is somewhat higher than the budget. Section
+\@ref(sec:eval) measures the difference. Writing to temporary files also
+costs time and disk space, since a sort that does not fit reads and writes
+its input once more.
 
-**Partitioned operations** make one pass that routes rows to per-key run
-files, then process one partition at a time. `offload(x, by = key)` first
-writes `x` to a temporary file. It then reads that file batch by batch and
-routes each batch's rows into per-key buffers held as R data frames,
-flushing them to run files when their combined size passes
-`vectra_mem() / 8`. The routing cost is therefore paid in R. It also
-produces one run file per key per flush, so a key with many values produces
-many small files. `group_map()` and `group_modify()` then load one shard at a
-time, and their peak is the largest shard as an R data frame.
+## Reading less
 
-**Resident comparison sides.** A spatial join against an \pkg{sf} layer
-keeps that layer, its prepared geometries, and its spatial index in memory,
-together with one input batch and the output buffer.
+The cheapest batch is one that is never read. Before a plan runs, vectra
+rewrites it in two ways. It marks the columns each node needs, so that a scan
+decodes only those. And it hands the conditions of each filter to the scans
+below it, which use them to skip blocks. A block is skipped when its stored
+minimum and maximum [@moerkotte1998sma] rule the condition out, when the
+column is sorted and a binary search places the condition outside the block,
+or when a hash index built with `create_index()` shows that the block does
+not contain the requested key. Both rewrites pass through `mutate()`,
+`select()` and `rename()`, and filter conditions also reach the scans below
+an `arrange()` and inside a `bind_rows()` of several files. A filter
+therefore skips the same blocks whether it is written before or after a
+`mutate()`. Neither rewrite passes through a join yet, so a `select()` placed
+before a join still determines which columns the join's inputs read.
 
-**Materialisation in R.** `collect()` returns the whole result as a data
-frame, and it is the only terminal operation whose memory grows with the
-result. It is safe for summaries and selective subsets. For results of
-roughly the input's size, a file sink or a fold is the bounded alternative.
-Its cost is not only the data. An R data frame stores each value in R's own
-representation (8 bytes per double, a pointer per string), so a collected
-result is usually larger than its compressed `.vtr` form. A few operations
-fall back to R and collect their input: `slice_tail()`, `reframe()`,
-`slice_min()` with `with_ties = TRUE` (the dplyr default), and `distinct()`
-with `.keep_all = TRUE` on a column subset.
+These rewrites rely on what a file format records. A `.vtr` file stores each
+column of each block as one compressed record and ends with an index that
+gives every record's position, size, minimum, maximum and number of missing
+values. A scan reads the index once and then only the records it needs.
+`append_vtr()` adds blocks or columns to a file without rewriting the
+existing ones. `tbl_parquet()` reads Parquet files with the same column
+selection and block skipping, using the statistics in the Parquet footer.
+`tbl_csv()`, `tbl_sqlite()` and `tbl_tiff()` read CSV files, SQLite tables and
+GeoTIFF rasters as streams of batches, a raster as one row per pixel. These
+readers and the compression code are part of the package sources, so
+installing vectra requires no system library.
 
-These classes compose. The memory of a pipeline is the sum over its
-simultaneously active stateful nodes, plus one batch per streaming stage.
-Because the stateful nodes share one budget knob rather than one budget, a
-plan with a sort and a spilling join can hold up to twice the budget.
-`explain()` marks each node as streaming or materialising, which is enough
-to find the nodes that count.
+# From the stream into R {#sec:sinks}
+
+A query engine that keeps its memory bounded only helps if the result can
+leave it without being assembled in memory. Table \@ref(tab:sinks-tab) lists
+the functions that run a plan and what each of them places in R.
+
+```{r sinks-tab}
+sinks <- data.frame(
+  Function = c("collect()", "write_vtr(), write_csv(), write_sqlite(), write_tiff()",
+               "collect_chunked(x, f, .init)", "chunk_feeder(x)",
+               "offload(x)", "offload(x, by = key)", "group_map(), group_modify()"),
+  `Held in R` = c("the whole result", "nothing", "one batch and the value f returns", "one batch",
+                  "nothing", "nothing", "one partition"),
+  `Typical use` = c("results that fit: summaries, subsets", "large results, format conversion",
+                    "summaries computed in one pass", "model fits that read the data several times",
+                    "preparing a query once for several passes", "splitting a table by group on disk",
+                    "a model or any R function per group"),
+  check.names = FALSE)
+ktab(sinks, "Functions that run a plan, and what each holds in R memory.", widths = c("5.4cm", "3.6cm", "5cm"))
+```
+
+## One batch at a time
+
+`collect_chunked()` calls an R function on each batch of a result and carries
+a value from one call to the next. The function receives that value and the
+batch as a data frame, and returns the updated value. Any summary that can be
+updated batch by batch can be computed this way in one pass, whatever the
+size of the result. The example accumulates the cross-products of a linear
+regression of cover on year. The fit that follows is exact, and R never holds
+more than one batch:
+
+```{r fold, echo = TRUE}
+acc <- tbl(f_obs) |>
+  select(cover, year) |>
+  collect_chunked(
+    function(acc, batch) {
+      X <- cbind(1, batch$year - 2000)
+      list(XtX = acc$XtX + crossprod(X),
+           Xty = acc$Xty + crossprod(X, batch$cover))
+    },
+    .init = list(XtX = matrix(0, 2, 2), Xty = matrix(0, 2, 1)))
+drop(solve(acc$XtX, acc$Xty))
+```
+
+## Several passes for a model fit
+
+Many models cannot be fitted in one pass. A generalised linear model fitted
+by iteratively reweighted least squares reads its data once per iteration
+[@mccullagh1989glm]. `biglm::bigglm()` implements this for data supplied in
+chunks, and it asks for the chunks through a function that it can also tell
+to start again from the first chunk. `chunk_feeder()` turns a query into such
+a function.
+
+A plan can be run only once, so repeating a query means running all of it
+again: the scan, the joins and the derived columns. `offload()` avoids this.
+It runs the query once, writes the result to a temporary `.vtr` file, and
+returns an object that reads that file from the start each time it is asked.
+Each iteration of the fit then costs one scan of the prepared columns. The
+example fits a logistic regression of whether a species covers more than half
+of a plot, on a table that is first joined to the site regions:
+
+```{r glm, echo = TRUE}
+prepared <- tbl(f_obs) |>
+  left_join(tbl(f_site), by = "site") |>
+  mutate(dominant = if_else(cover > 50, 1, 0), decade = (year - 2000) / 10) |>
+  select(dominant, decade, region) |>
+  offload()
+fit <- biglm::bigglm(dominant ~ decade + region, data = chunk_feeder(prepared),
+                     family = binomial())
+round(coef(fit), 3)
+```
+
+## One partition at a time
+
+Some computations need all rows of a group together and cannot be updated
+batch by batch: a mixed model, a resampling scheme, or any function written
+for a data frame. For these, `offload(x, by = key)` splits a result on disk
+into one partition per value of the key, in a single pass. The key can also
+be cut into ranges or hashed into a fixed number of partitions when it has
+many values. `group_map()` then reads one partition at a time into a data
+frame and calls a function on it, and `group_modify()` binds the data frames
+the function returns into one. Peak memory is set by the largest partition,
+not by the table:
+
+```{r partition, echo = TRUE}
+parts <- tbl(f_obs) |>
+  left_join(tbl(f_site), by = "site") |>
+  offload(by = "region")
+group_modify(parts, function(d, region) {
+  m <- lm(cover ~ I(year - 2000), data = d)
+  data.frame(rows = nrow(d), slope = unname(coef(m)[2]))
+})
+```
+
+## Spatial joins on the stream
+
+Geometries travel through a plan as an ordinary column of well-known binary
+(WKB), or, for points, as two coordinate columns. `spatial_join()` tags each
+row of a stream with the attributes of the features of a second layer that it
+intersects, lies within, or is nearest to. The second layer is held in
+memory. It is parsed once into GEOS geometries [@geos] that are prepared for
+repeated tests and indexed by a search tree, and each batch of the stream is
+then tested against it in C, on several threads. The output is again a
+stream, so a point-in-polygon join can feed a `count()` or a file without a
+table of points ever existing in R. GEOS is supplied by the \CRANpkg{libgeos}
+package [@libgeos]. This path applies to planar coordinates, including
+longitude and latitude treated as planar. For geographic coordinates with
+spherical geometry switched on in \pkg{sf}, the join is delegated to
+`sf::st_join()` batch by batch. When both layers are too large for memory,
+`spatial_join(partition = grid(cellsize))` assigns both to the cells of a
+regular grid and joins one cell at a time.
 
 ```{r eval-section, child = "sections/evaluation.Rmd"}
 ```
@@ -475,15 +428,16 @@ to find the nodes that count.
 The results in this paper were obtained with R `r R_VERSION` [@rcore] and
 vectra `r VECTRA_VERSION`, arrow `r ARROW_VERSION`, duckdb
 `r DUCKDB_VERSION`, data.table `r DT_VERSION`, sf `r SF_VERSION` (GEOS
-`r GEOS_VERSION`), and biglm `r BIGLM_VERSION`, on Ubuntu 24.04 in a virtual
-machine with two virtual CPUs (Intel Xeon, 2.1 GHz), 8 GB of memory, no
-swap, and local SSD storage. The benchmark harness, the case-study scripts,
-and the raw measurements are in the supplementary material and in the
-package repository at <https://github.com/gcol33/vectra>. vectra is
-available from CRAN at <https://CRAN.R-project.org/package=vectra>.
+`r GEOS_VERSION`), and biglm `r BIGLM_VERSION`, installed as binary packages
+on Ubuntu 24.04. The measured processes ran in a Linux control group limited
+to 8 GB of memory, no swap and two logical processors of an Intel Core
+i9-14900K, on a virtual machine (Windows Subsystem for Linux 2) with its data
+on a local NVMe solid-state drive. The benchmark harness, the case-study scripts
+and the raw measurements are in the supplementary material and in the `paper`
+directory of the package repository at <https://github.com/gcol33/vectra>.
+vectra is available from CRAN at <https://CRAN.R-project.org/package=vectra>.
 
 # Acknowledgements
 
-<!-- TODO(Gilles): funding, colleagues, GBIF data publishers. -->
 We thank the data publishers who make their occurrence records available
 through GBIF.

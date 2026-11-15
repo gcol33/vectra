@@ -112,6 +112,35 @@ test_that("empty input and ungrouped summarise are unchanged", {
   expect_equal(tot$n, 1)
 })
 
+test_that("ungrouped summarise() of no rows returns one row, as in R", {
+  df <- data.frame(g = c(1L, 2L), x = c(1.5, 2.5), s_col = c("a", "b"),
+                   stringsAsFactors = FALSE)
+  f <- make_vtr(df); on.exit(unlink(f))
+  none <- df[df$g > 5, ]
+
+  got <- suppressWarnings(
+    tbl(f) |> filter(g > 5) |>
+      summarise(n = n(), s = sum(x), m = mean(x), lo = min(x), hi = max(x),
+                nd = n_distinct(s_col), md = median(x), sdv = sd(x),
+                fs = first(s_col), an = any(x > 0), al = all(x > 0)) |>
+      collect())
+  expect_equal(nrow(got), 1L)
+  expect_equal(got$n, 0)
+  expect_equal(got$s, sum(none$x))
+  expect_equal(got$m, mean(none$x))
+  expect_equal(got$lo, suppressWarnings(min(none$x)))
+  expect_equal(got$hi, suppressWarnings(max(none$x)))
+  expect_equal(got$nd, length(unique(none$s_col)))
+  expect_equal(got$md, median(none$x))
+  expect_equal(got$sdv, sd(none$x))
+  expect_true(is.na(got$fs))
+  expect_equal(as.logical(got$an), any(none$x > 0))
+  expect_equal(as.logical(got$al), all(none$x > 0))
+
+  expect_equal((tbl(f) |> filter(g > 5) |> count() |> collect())$n, 0)
+  expect_equal((tbl(f) |> filter(g > 5) |> tally() |> collect())$n, 0)
+})
+
 test_that("holistic aggregates keep their sort-based path", {
   set.seed(3)
   df <- data.frame(g = sample(1:50, 5000, TRUE), x = sample(1:30, 5000, TRUE))

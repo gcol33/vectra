@@ -248,3 +248,162 @@ test_that("explain() before collect() does not change the result", {
   want <- transform(df, z = a * 2)[df$id <= 700 & df$sp == "ant", ]
   expect_same_rows(got, want)
 })
+
+# ---- joins ----
+
+join_fixture <- function(n = 5000, m = 4000, rg = 500) {
+  set.seed(7)
+  x <- data.frame(a = runif(n), v = seq_len(n), b = runif(n),
+                  g = sample(letters[1:4], n, TRUE), w = runif(n),
+                  stringsAsFactors = FALSE)
+  y <- data.frame(v = seq_len(m) + 500L, w = runif(m), junk1 = runif(m),
+                  junk2 = "x", stringsAsFactors = FALSE)
+  y$w[sample(m, 300)] <- NA
+  fx <- tempfile(fileext = ".vtr"); fy <- tempfile(fileext = ".vtr")
+  write_vtr(x, fx, batch_size = rg)
+  write_vtr(y, fy, batch_size = rg)
+  cols <- c("a", "v", "b", "g", "w.x", "w.y", "junk1", "junk2")
+  list(x = x, y = y, fx = fx, fy = fy,
+       inner = merge(x, y, by = "v")[, cols],
+       left  = merge(x, y, by = "v", all.x = TRUE)[, cols],
+       full  = merge(x, y, by = "v", all = TRUE)[, cols])
+}
+
+test_that("a join reads only the columns the plan above it uses", {
+  j <- join_fixture(); on.exit(unlink(c(j$fx, j$fy)))
+
+  q <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |> select(g, w.y)
+  txt <- plan_text(q)
+  expect_match(txt, "2/5 cols \\(pruned\\)")
+  expect_match(txt, "2/4 cols \\(pruned\\)")
+  expect_same_rows(collect(q), j$inner[, c("g", "w.y")])
+
+  # the suffixed name survives when the column it collided with is not read
+  got <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |> select(w.x, junk1) |>
+    collect()
+  expect_same_rows(got, j$inner[, c("w.x", "junk1")])
+
+  got <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |> collect()
+  expect_same_rows(got, j$inner)
+
+  got <- tbl(j$fx) |> left_join(tbl(j$fy), by = "v") |> select(v, junk2) |> collect()
+  expect_same_rows(got, j$left[, c("v", "junk2")])
+
+  got <- tbl(j$fx) |> full_join(tbl(j$fy), by = "v") |> select(v, a, junk1) |>
+    collect()
+  expect_same_rows(got, j$full[, c("v", "a", "junk1")])
+
+  q <- tbl(j$fx) |> semi_join(tbl(j$fy), by = "v") |> select(g)
+  expect_match(plan_text(q), "1/4 cols \\(pruned\\)")
+  expect_same_rows(collect(q), j$x[j$x$v %in% j$y$v, "g", drop = FALSE])
+
+  got <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |>
+    inner_join(tbl(j$fy) |> select(v, j3 = junk1), by = "v") |>
+    select(v, j3, w.x) |> collect()
+  want <- merge(j$inner, data.frame(v = j$y$v, j3 = j$y$junk1), by = "v")
+  expect_same_rows(got, want[, c("v", "j3", "w.x")])
+
+  got <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |> group_by(g) |>
+    summarise(n = n(), s = sum(junk1)) |> collect()
+  want <- aggregate(junk1 ~ g, j$inner, sum)
+  expect_equal(got$s[order(got$g)], want$junk1[order(want$g)])
+})
+
+test_that("a pruned join that spills keeps its column names", {
+  j <- join_fixture(); on.exit(unlink(c(j$fx, j$fy)))
+  old <- options(vectra.memory = 3000); on.exit(options(old), add = TRUE)
+  got <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |> select(v, w.y) |> collect()
+  expect_same_rows(got, j$inner[, c("v", "w.y")])
+  got <- tbl(j$fx) |> left_join(tbl(j$fy), by = "v") |> select(w.x, junk1) |> collect()
+  expect_same_rows(got, j$left[, c("w.x", "junk1")])
+})
+
+test_that("a filter above a join prunes row groups on both inputs", {
+  j <- join_fixture(); on.exit(unlink(c(j$fx, j$fy)))
+  n_pushed <- function(q) {
+    txt <- plan_text(q)
+    lengths(regmatches(txt, gregexpr("predicate pushdown", txt)))
+  }
+
+  q <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |> filter(v <= 900, w.y > 0.2)
+  expect_equal(n_pushed(q), 2)
+  d <- j$inner
+  expect_same_rows(collect(q), d[d$v <= 900 & !is.na(d$w.y) & d$w.y > 0.2, ])
+
+  q <- tbl(j$fx) |> inner_join(tbl(j$fy), by = "v") |> filter(a > 0.5 | junk1 > 0.5)
+  expect_equal(n_pushed(q), 0)
+  expect_same_rows(collect(q), d[d$a > 0.5 | d$junk1 > 0.5, ])
+
+  # key columns under different names
+  q <- tbl(j$fx) |> inner_join(tbl(j$fy) |> rename(key = v), by = c("v" = "key")) |>
+    filter(v > 4000, junk1 < 0.5)
+  expect_equal(n_pushed(q), 2)
+  expect_same_rows(collect(q), d[d$v > 4000 & d$junk1 < 0.5, ])
+
+  # key columns of different types: the right input is not pruned on the key
+  fy2 <- tempfile(fileext = ".vtr"); on.exit(unlink(fy2), add = TRUE)
+  y2 <- j$y; y2$v <- as.double(y2$v)
+  write_vtr(y2, fy2, batch_size = 500)
+  q <- tbl(j$fx) |> inner_join(tbl(fy2), by = "v") |> filter(v > 4000)
+  expect_equal(n_pushed(q), 1)
+  expect_same_rows(collect(q), d[d$v > 4000, ])
+})
+
+test_that("pushdown below left, semi, anti and full joins keeps the rows", {
+  j <- join_fixture(); on.exit(unlink(c(j$fx, j$fy)))
+  l <- j$left
+
+  got <- tbl(j$fx) |> left_join(tbl(j$fy), by = "v") |> filter(w.y > 0.9) |> collect()
+  expect_same_rows(got, l[!is.na(l$w.y) & l$w.y > 0.9, ])
+
+  got <- tbl(j$fx) |> left_join(tbl(j$fy), by = "v") |> filter(v > 4400) |> collect()
+  expect_same_rows(got, l[l$v > 4400, ])
+
+  # rows without a partner pass is.na() and `%in%` with NA in the set
+  got <- tbl(j$fx) |> left_join(tbl(j$fy), by = "v") |>
+    filter(is.na(junk1), v <= 700) |> collect()
+  expect_same_rows(got, l[is.na(l$junk1) & l$v <= 700, ])
+
+  got <- tbl(j$fx) |> left_join(tbl(j$fy), by = "v") |>
+    filter(junk2 %in% c("zz", NA)) |> collect()
+  expect_same_rows(got, l[l$junk2 %in% c("zz", NA), ])
+
+  got <- tbl(j$fx) |> left_join(tbl(j$fy), by = "v") |>
+    filter(junk1 > 0.95 | is.na(junk1)) |> collect()
+  expect_same_rows(got, l[is.na(l$junk1) | l$junk1 > 0.95, ])
+
+  got <- tbl(j$fx) |> semi_join(tbl(j$fy), by = "v") |> filter(v <= 800) |> collect()
+  expect_same_rows(got, j$x[j$x$v %in% j$y$v & j$x$v <= 800, ])
+
+  got <- tbl(j$fx) |> anti_join(tbl(j$fy), by = "v") |> filter(v > 4300) |> collect()
+  expect_same_rows(got, j$x[!(j$x$v %in% j$y$v) & j$x$v > 4300, ])
+
+  f <- j$full
+  q <- tbl(j$fx) |> full_join(tbl(j$fy), by = "v") |> filter(v > 4400)
+  expect_no_match(plan_text(q), "predicate pushdown")
+  expect_same_rows(collect(q), f[f$v > 4400, ])
+  got <- tbl(j$fx) |> full_join(tbl(j$fy), by = "v") |> filter(is.na(a)) |> collect()
+  expect_same_rows(got, f[is.na(f$a), ])
+})
+
+test_that("bind_rows() inputs with filters of their own agree on the columns", {
+  fx <- opt_fixture(); on.exit(unlink(fx$f))
+  df <- fx$df
+
+  build <- function()
+    bind_rows(tbl(fx$f) |> filter(a > 50), tbl(fx$f) |> filter(b > 0.5)) |>
+      select(id)
+  want <- c(df$id[!is.na(df$a) & df$a > 50], df$id[!is.na(df$b) & df$b > 0.5])
+  expect_equal(collect(build())$id, as.double(want))
+
+  q <- build()
+  invisible(capture.output(explain(q)))
+  invisible(capture.output(explain(q)))
+  expect_equal(collect(q)$id, as.double(want))
+
+  got <- bind_rows(tbl(fx$f) |> filter(sp == "ant"), tbl(fx$f) |> filter(k <= 3)) |>
+    group_by(sp) |> summarise(n = n()) |> collect()
+  both <- rbind(df[df$sp == "ant", ], df[df$k <= 3, ])
+  want <- as.data.frame(table(both$sp), stringsAsFactors = FALSE)
+  expect_equal(got$n[order(got$sp)], as.double(want$Freq[order(want$Var1)]))
+})

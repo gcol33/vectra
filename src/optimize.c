@@ -147,21 +147,6 @@ static void project_drop_unneeded(ProjectNode *pn, const uint8_t *parent_needed,
     free(keep);
 }
 
-/* Output schema of a concat: the first child's names, types widened to the
-   common type across children, as concat_node_create builds it. */
-static void concat_sync_schema(ConcatNode *cn) {
-    VecSchema s = vec_schema_copy(&cn->children[0]->output_schema);
-    for (int i = 1; i < cn->n_children; i++) {
-        const VecSchema *cs = &cn->children[i]->output_schema;
-        for (int c = 0; c < s.n_cols && c < cs->n_cols; c++)
-            if (s.col_types[c] != cs->col_types[c])
-                s.col_types[c] = vec_common_type(s.col_types[c],
-                                                 cs->col_types[c]);
-    }
-    vec_schema_free(&cn->base.output_schema);
-    cn->base.output_schema = s;
-}
-
 static void propagate_cols(VecNode *node, const uint8_t *parent_needed,
                             int parent_ncols) {
     const char *kind = node->kind ? node->kind : "";
@@ -392,36 +377,54 @@ static void propagate_cols(VecNode *node, const uint8_t *parent_needed,
         return;
     }
 
-    /* ---- Join: propagate to both sides ---- */
+    /* ---- Join: each side supplies its key columns and the output columns
+       the parent reads from it ---- */
     if (strcmp(kind, "JoinNode") == 0) {
         JoinNode *jn = (JoinNode *)node;
+        if (!join_node_unstarted(jn)) return;
 
-        /* Left side: need all left columns (we don't track which output
-         * columns map to which side, so conservatively keep all) */
-        const VecSchema *ls = &jn->left->output_schema;
-        int ln = ls->n_cols;
-        uint8_t *left_needed = (uint8_t *)malloc((size_t)ln);
-        memset(left_needed, 1, (size_t)ln);
+        int ln = jn->left->output_schema.n_cols;
+        int rn = jn->right->output_schema.n_cols;
+        int on = jn->base.output_schema.n_cols;
+        uint8_t *left_needed = (uint8_t *)calloc((size_t)(ln > 0 ? ln : 1), 1);
+        uint8_t *right_needed = (uint8_t *)calloc((size_t)(rn > 0 ? rn : 1), 1);
 
-        const VecSchema *rs = &jn->right->output_schema;
-        int rn = rs->n_cols;
-        uint8_t *right_needed = (uint8_t *)malloc((size_t)rn);
-        memset(right_needed, 1, (size_t)rn);
+        for (int i = 0; i < on && i < parent_ncols; i++) {
+            if (!parent_needed[i]) continue;
+            int side, col;
+            join_output_source(jn, i, &side, &col);
+            (side ? right_needed : left_needed)[col] = 1;
+        }
+        for (int k = 0; k < jn->n_keys; k++) {
+            left_needed[jn->keys[k].left_col] = 1;
+            right_needed[jn->keys[k].right_col] = 1;
+        }
 
+        JoinBinding *binding = join_binding_capture(jn);
         propagate_cols(jn->left, left_needed, ln);
         propagate_cols(jn->right, right_needed, rn);
+        join_binding_apply(jn, binding);
         free(left_needed);
         free(right_needed);
         return;
     }
 
-    /* ---- Concat: propagate to all children ---- */
+    /* ---- Concat: each child supplies the needed columns, found by name (a
+       child's own filter can make it keep a column its siblings dropped) ---- */
     if (strcmp(kind, "ConcatNode") == 0) {
         ConcatNode *cn = (ConcatNode *)node;
-        for (int i = 0; i < cn->n_children; i++)
-            propagate_cols(cn->children[i], parent_needed, parent_ncols);
-        if (cn->children[0]->output_schema.n_cols != cn->base.output_schema.n_cols)
-            concat_sync_schema(cn);
+        const VecSchema *os = &cn->base.output_schema;
+        for (int i = 0; i < cn->n_children; i++) {
+            const VecSchema *cs = &cn->children[i]->output_schema;
+            int n = cs->n_cols;
+            uint8_t *child_needed = (uint8_t *)calloc((size_t)(n > 0 ? n : 1), 1);
+            for (int c = 0; c < os->n_cols && c < parent_ncols; c++)
+                if (parent_needed[c])
+                    mark_needed(os->col_names[c], cs, child_needed);
+            propagate_cols(cn->children[i], child_needed, n);
+            free(child_needed);
+        }
+        concat_bind_schema(cn);
         return;
     }
 
@@ -443,24 +446,16 @@ static void propagate_cols(VecNode *node, const uint8_t *parent_needed,
  * The copy descends through nodes that pass rows unchanged in value and only
  * drop or reorder them in ways the filter above would not undo: projections
  * (column references are renamed to the child's names; a reference to a
- * computed column makes its conjunct unpushable), filters, sorts, and concats
- * (one copy per input whose referenced columns carry the concat's own types).
- * It stops at limits, top-n, windows, aggregates and joins, where removing
- * input rows changes the rows or values that come out.
+ * computed column makes its conjunct unpushable), filters, sorts, concats
+ * (one copy per input whose referenced columns carry the concat's own types)
+ * and joins (each input gets the leaves on its own columns; see
+ * push_into_join). It stops at limits, top-n, windows and aggregates, where
+ * removing input rows changes the rows or values that come out.
  */
 
 static int is_prunable_lit(const VecExpr *e) {
     return e && (e->kind == EXPR_LIT_INT64 || e->kind == EXPR_LIT_DOUBLE ||
                  e->kind == EXPR_LIT_STRING);
-}
-
-static char *dup_str(const char *s) {
-    if (!s) return NULL;
-    size_t n = strlen(s) + 1;
-    char *d = (char *)malloc(n);
-    if (!d) vectra_error("alloc failed in optimizer");
-    memcpy(d, s, n);
-    return d;
 }
 
 /* Copy of one node: every scalar field, and of the owned pointers only the
@@ -477,8 +472,8 @@ static VecExpr *copy_node(const VecExpr *e) {
     c->children = NULL; c->n_children = 0;
     c->paste_sep = NULL;
 
-    c->col_name = dup_str(e->col_name);
-    c->lit_str = dup_str(e->lit_str);
+    c->col_name = vec_strdup(e->col_name);
+    c->lit_str = vec_strdup(e->lit_str);
     if (e->kind == EXPR_IN) {
         size_t n = (size_t)(e->n_set > 0 ? e->n_set : 0);
         if (e->set_dbl) {
@@ -494,7 +489,7 @@ static VecExpr *copy_node(const VecExpr *e) {
         if (e->set_str) {
             c->set_str = (char **)calloc(n + 1, sizeof(char *));
             if (!c->set_str) vectra_error("alloc failed in optimizer");
-            for (size_t i = 0; i < n; i++) c->set_str[i] = dup_str(e->set_str[i]);
+            for (size_t i = 0; i < n; i++) c->set_str[i] = vec_strdup(e->set_str[i]);
         }
     }
     return c;
@@ -554,12 +549,19 @@ static VecExpr *leaf_colref(const VecExpr *e) {
     return e->left->kind == EXPR_COL_REF ? e->left : e->right;
 }
 
-/* Rewrite the pruning predicate `e` (owned) into the child column names of
-   `pn`, dropping what refers to a computed column. */
-static VecExpr *through_project(VecExpr *e, const ProjectNode *pn) {
+static void push_into(VecNode *node, VecExpr *pred);
+
+/* The name under which one input of a node supplies the values of the node's
+   output column `name`, or NULL when that input does not supply them. */
+typedef const char *(*ColSourceFn)(const void *ctx, const char *name);
+
+/* Rewrite the pruning predicate `e` (owned) into the column names of an input,
+   dropping the leaves whose column that input does not supply. */
+static VecExpr *remap_refs(VecExpr *e, ColSourceFn source, const void *ctx) {
+    if (!e) return NULL;
     if (e->kind == EXPR_BOOL) {
-        VecExpr *l = through_project(e->left, pn);
-        VecExpr *r = through_project(e->right, pn);
+        VecExpr *l = remap_refs(e->left, source, ctx);
+        VecExpr *r = remap_refs(e->right, source, ctx);
         char op = e->op;
         e->left = e->right = NULL;
         vec_expr_free(e);
@@ -567,10 +569,27 @@ static VecExpr *through_project(VecExpr *e, const ProjectNode *pn) {
     }
 
     VecExpr *ref = leaf_colref(e);
+    const char *src = source(ctx, ref->col_name);
+    if (!src) {
+        vec_expr_free(e);
+        return NULL;
+    }
+    if (strcmp(src, ref->col_name) != 0) {
+        char *renamed = vec_strdup(src);
+        free(ref->col_name);
+        ref->col_name = renamed;
+    }
+    return e;
+}
+
+/* A projection supplies a column it passes through or renames; a computed
+   column has no source. */
+static const char *project_source(const void *ctx, const char *name) {
+    const ProjectNode *pn = (const ProjectNode *)ctx;
     const ProjEntry *hit = NULL;
     int n_hits = 0;
     for (int i = 0; i < pn->n_entries; i++)
-        if (strcmp(pn->entries[i].output_name, ref->col_name) == 0) {
+        if (strcmp(pn->entries[i].output_name, name) == 0) {
             hit = &pn->entries[i];
             n_hits++;
         }
@@ -581,16 +600,82 @@ static VecExpr *through_project(VecExpr *e, const ProjectNode *pn) {
         else if (hit->expr->kind == EXPR_COL_REF)
             src = hit->expr->col_name;
     }
-    if (!src || vec_schema_find_col(&pn->child->output_schema, src) < 0) {
-        vec_expr_free(e);
+    if (!src || vec_schema_find_col(&pn->child->output_schema, src) < 0)
         return NULL;
+    return src;
+}
+
+typedef struct {
+    const JoinNode *jn;
+    int             side;   /* 0 = left input, 1 = right input */
+} JoinSide;
+
+/* A join input supplies the output columns taken from it. The right input also
+   supplies a key column the output takes from the left: on every matched row
+   the two key values are equal, so a row-group the predicate rules out on the
+   right key holds no partner of a row the filter keeps. That needs the two key
+   columns to be of one type, so the literal compares the same way on both. */
+static const char *join_side_source(const void *ctx, const char *name) {
+    const JoinSide *js = (const JoinSide *)ctx;
+    const JoinNode *jn = js->jn;
+    const VecSchema *os = &jn->base.output_schema;
+    const VecSchema *ls = &jn->left->output_schema;
+    const VecSchema *rs = &jn->right->output_schema;
+
+    int out = -1;
+    for (int i = 0; i < os->n_cols; i++)
+        if (strcmp(os->col_names[i], name) == 0) {
+            if (out >= 0) return NULL;
+            out = i;
+        }
+    if (out < 0) return NULL;
+
+    int side, col;
+    join_output_source(jn, out, &side, &col);
+    if (side == js->side) return (side ? rs : ls)->col_names[col];
+    if (js->side == 1)
+        for (int k = 0; k < jn->n_keys; k++) {
+            int rc = jn->keys[k].right_col;
+            if (jn->keys[k].left_col == col &&
+                ls->col_types[col] == rs->col_types[rc])
+                return rs->col_names[rc];
+        }
+    return NULL;
+}
+
+/* 1 when a `%in%` leaf of `e` has NA in its set, so that the leaf is TRUE on
+   a missing value. */
+static int in_set_matches_na(const VecExpr *e) {
+    if (e->kind == EXPR_BOOL)
+        return in_set_matches_na(e->left) || in_set_matches_na(e->right);
+    return e->kind == EXPR_IN && e->set_has_na;
+}
+
+/* Hand each input of a join the part of `pred` it can prune with.
+ *
+ * Inner, semi and anti: skipping an input row that fails its part removes only
+ * output rows the filter above drops (inner, semi), or lets through left rows
+ * that fail the same part themselves (anti).
+ *
+ * Left: the left input as above. Skipping a right row can turn its left
+ * partner into an unmatched row with NA in the right columns; the filter still
+ * drops that row as long as no leaf is TRUE on NA, which only `%in%` with NA in
+ * its set is.
+ *
+ * Full: no input is pruned, since an unmatched row of either side is emitted
+ * with NA in the other side's columns and the filter can keep it. */
+static void push_into_join(JoinNode *jn, const VecExpr *pred) {
+    if (jn->kind == JOIN_FULL) return;
+    JoinSide left = { jn, 0 }, right = { jn, 1 };
+
+    push_into(jn->left, remap_refs(prunable_copy(pred), join_side_source, &left));
+
+    VecExpr *r = remap_refs(prunable_copy(pred), join_side_source, &right);
+    if (r && jn->kind == JOIN_LEFT && in_set_matches_na(r)) {
+        vec_expr_free(r);
+        r = NULL;
     }
-    if (strcmp(src, ref->col_name) != 0) {
-        char *renamed = dup_str(src);
-        free(ref->col_name);
-        ref->col_name = renamed;
-    }
-    return e;
+    push_into(jn->right, r);
 }
 
 /* 1 when every column `e` references has the same type in `have` as in
@@ -624,7 +709,12 @@ static void push_into(VecNode *node, VecExpr *pred) {
     }
     if (strcmp(kind, "ProjectNode") == 0) {
         ProjectNode *pn = (ProjectNode *)node;
-        push_into(pn->child, through_project(pred, pn));
+        push_into(pn->child, remap_refs(pred, project_source, pn));
+        return;
+    }
+    if (strcmp(kind, "JoinNode") == 0) {
+        push_into_join((JoinNode *)node, pred);
+        vec_expr_free(pred);
         return;
     }
     if (strcmp(kind, "FilterNode") == 0) {

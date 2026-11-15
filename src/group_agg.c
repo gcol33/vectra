@@ -45,13 +45,6 @@ static VecType agg_output_type(AggKind kind, VecType input_type) {
     return VEC_DOUBLE;
 }
 
-static char *str_dup(const char *s) {
-    size_t len = strlen(s);
-    char *d = (char *)malloc(len + 1);
-    memcpy(d, s, len + 1);
-    return d;
-}
-
 /* Resolve each aggregate's input column index and type in schema cs; n() has
    no input column (index -1, typed int64). */
 static void agg_resolve_inputs(const GroupAggNode *ga, const VecSchema *cs,
@@ -84,9 +77,9 @@ static inline void agg_feed_row(AggAccum *accums, int n_aggs, const int *idx,
 /* Set the result batch's column names: keys, then aggregate outputs. */
 static void group_agg_name_columns(const GroupAggNode *ga, VecBatch *out) {
     for (int k = 0; k < ga->n_keys; k++)
-        out->col_names[k] = str_dup(ga->key_names[k]);
+        out->col_names[k] = vec_strdup(ga->key_names[k]);
     for (int a = 0; a < ga->n_aggs; a++)
-        out->col_names[ga->n_keys + a] = str_dup(ga->agg_specs[a].output_name);
+        out->col_names[ga->n_keys + a] = vec_strdup(ga->agg_specs[a].output_name);
 }
 
 /* Emitted result batches hold at most this many groups. */
@@ -589,6 +582,14 @@ static void hagg_sort_order(HashAggNode *h) {
 static void hagg_prepare_emit(HashAggNode *h) {
     GroupAggNode *ga = h->ga;
     int ns = h->n_shards;
+    /* An ungrouped aggregate is one group whether or not a row arrived:
+       summarise() of an empty input returns one row, each aggregate at its
+       value over no rows. */
+    if (ga->n_keys == 0 && h->shards[0].ht.n_groups == 0) {
+        for (int a = 0; a < ga->n_aggs; a++)
+            agg_accum_ensure(&h->shards[0].accums[a], 1);
+        h->shards[0].ht.n_groups = 1;
+    }
     h->n_out = 0;
     for (int s = 0; s < ns; s++) h->n_out += h->shards[s].ht.n_groups;
     h->order = (int64_t *)malloc((size_t)(h->n_out > 0 ? h->n_out : 1) *
@@ -675,14 +676,14 @@ static VecNode *hagg_partition_node(HashAggNode *h, int p) {
         return hagg_node_create(ga, scan, 1, h->depth + 1, h->budget, 0);
 
     char **keys = (char **)malloc((size_t)ga->n_keys * sizeof(char *));
-    for (int k = 0; k < ga->n_keys; k++) keys[k] = str_dup(ga->key_names[k]);
+    for (int k = 0; k < ga->n_keys; k++) keys[k] = vec_strdup(ga->key_names[k]);
     AggSpec *specs = (AggSpec *)calloc((size_t)(ga->n_aggs > 0 ? ga->n_aggs : 1),
                                        sizeof(AggSpec));
     for (int a = 0; a < ga->n_aggs; a++) {
         specs[a] = ga->agg_specs[a];
-        specs[a].output_name = str_dup(ga->agg_specs[a].output_name);
+        specs[a].output_name = vec_strdup(ga->agg_specs[a].output_name);
         specs[a].input_col = ga->agg_specs[a].input_col
-            ? str_dup(ga->agg_specs[a].input_col) : NULL;
+            ? vec_strdup(ga->agg_specs[a].input_col) : NULL;
     }
     GroupAggNode *sub = group_agg_create(scan, ga->n_keys, keys, ga->n_aggs,
                                          specs, ga->temp_dir, h->budget,

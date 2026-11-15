@@ -1,12 +1,12 @@
 # Stage 5: range size against climatic niche breadth. The occupancy table is
-# split on disk by European region; each shard is read into memory on its own,
-# reduced to one row per species, and modelled. A Europe-wide species table is
-# computed in the engine for comparison.
-suppressPackageStartupMessages(library(vectra))
-# One row per species from a shard of the occupancy table. Range size is the
-# summed area of occupied cells. Niche breadth is the standard deviation of the
-# cells' climate, rarefied to 10 cells (mean over 20 random draws) so that it is
-# measured at the same sample size for every species.
+# split on disk by European region. Each region's rows are read into memory on
+# their own, reduced to one row per species, and modelled. A Europe-wide
+# species table is computed in the engine for comparison.
+source("common.R")
+# One row per species from one region's rows of the occupancy table. Range
+# size is the summed area of occupied cells. Niche breadth is the standard
+# deviation of the cells' climate, rarefied to 10 cells (mean over 20 random
+# draws) so that it is measured at the same sample size for every species.
 species_tab <- function(d, k = 10, draws = 20) {
   set.seed(1)
   idx <- split(seq_len(nrow(d)), d$specieskey)
@@ -32,7 +32,9 @@ fit_one <- function(sp) {
 }
 p <- offload(tbl("occ_env.vtr") |> select(specieskey, n, area_km2, bio1, lp, region), by = "region")
 print(p)
+shard_rows <- group_modify(p, function(d, region) data.frame(rows = nrow(d)))
 by_region <- group_modify(p, function(d, region) fit_one(species_tab(d)))
+saveRDS(shard_rows, "shard_rows.rds")
 saveRDS(by_region, "fits_region.rds")
 # Europe-wide: species summary computed in the engine (sd as breadth), then lm()
 eu_sp <- tbl("occ_env.vtr") |>
@@ -41,8 +43,8 @@ eu_sp <- tbl("occ_env.vtr") |>
             sd_T = sd(bio1), sd_P = sd(lp)) |>
   collect()
 saveRDS(eu_sp, "species_europe.rds")
-eu_sp <- eu_sp[eu_sp$n_rec >= 50 & eu_sp$n_cells >= 10 & eu_sp$sd_T > 0 & eu_sp$sd_P > 0, ]
-m <- lm(log(range_km2) ~ log(sd_T) + log(sd_P) + log(n_rec), data = eu_sp)
+eu_fit <- eu_sp[eu_sp$n_rec >= 50 & eu_sp$n_cells >= 10 & eu_sp$sd_T > 0 & eu_sp$sd_P > 0, ]
+m <- lm(log(range_km2) ~ log(sd_T) + log(sd_P) + log(n_rec), data = eu_fit)
 saveRDS(m, "fit_europe.rds")
-print(summary(m)); print(by_region)
-cat("RESULT species=", nrow(eu_sp), "\n", sep = "")
+print(summary(m)); print(by_region); print(shard_rows)
+cat("RESULT species=", nrow(eu_sp), " species_fit=", nrow(eu_fit), "\n", sep = "")

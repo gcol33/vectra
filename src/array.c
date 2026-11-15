@@ -305,3 +305,59 @@ VecArray vec_array_gather(const VecArray *src, const int32_t *sel, int32_t sel_n
     }
     return dst;
 }
+
+void vec_array_gather_range(VecArray *dst, const VecArray *src,
+                            const int64_t *idx, int64_t lo, int64_t hi) {
+    for (int64_t i = lo; i < hi; i++) {
+        int64_t si = idx[i];
+        if (si >= 0 && vec_array_is_valid(src, si)) vec_array_set_valid(dst, i);
+        else                                        vec_array_set_null(dst, i);
+    }
+#define GATHER_VALUES(field)                                                 \
+    for (int64_t i = lo; i < hi; i++) {                                      \
+        if (i + VEC_PREFETCH_AHEAD < hi)                                     \
+            VEC_PREFETCH_READ(&src->buf.field[idx[i + VEC_PREFETCH_AHEAD]]); \
+        int64_t si = idx[i];                                                 \
+        if (si >= 0) dst->buf.field[i] = src->buf.field[si];                 \
+    }
+    switch (src->type) {
+    case VEC_INT64:  GATHER_VALUES(i64); break;
+    case VEC_DOUBLE: GATHER_VALUES(dbl); break;
+    case VEC_INT32:  GATHER_VALUES(i32); break;
+    case VEC_INT16:  GATHER_VALUES(i16); break;
+    case VEC_INT8:   GATHER_VALUES(i8);  break;
+    case VEC_BOOL:   GATHER_VALUES(bln); break;
+    case VEC_STRING: break;
+    }
+#undef GATHER_VALUES
+}
+
+VecArray vec_array_gather_strings(const VecArray *src, const int64_t *idx,
+                                  int64_t n) {
+    VecArray dst = vec_array_alloc(VEC_STRING, n);
+    int64_t total = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t si = idx[i];
+        if (si >= 0 && vec_array_is_valid(src, si))
+            total += src->buf.str.offsets[si + 1] - src->buf.str.offsets[si];
+    }
+    free(dst.buf.str.data);
+    dst.buf.str.data = (char *)malloc((size_t)(total > 0 ? total : 1));
+    if (!dst.buf.str.data) vectra_error("alloc failed for gathered strings");
+    dst.buf.str.data_len = total;
+
+    int64_t off = 0;
+    for (int64_t i = 0; i < n; i++) {
+        dst.buf.str.offsets[i] = off;
+        int64_t si = idx[i];
+        if (si >= 0 && vec_array_is_valid(src, si)) {
+            vec_array_set_valid(&dst, i);
+            int64_t s = src->buf.str.offsets[si];
+            int64_t slen = src->buf.str.offsets[si + 1] - s;
+            memcpy(dst.buf.str.data + off, src->buf.str.data + s, (size_t)slen);
+            off += slen;
+        }
+    }
+    dst.buf.str.offsets[n] = off;
+    return dst;
+}

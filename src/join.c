@@ -23,6 +23,8 @@
 
 /* Forward declarations */
 static int child_sorted_on_keys(VecNode *child, const int *key_idx, int n_keys);
+static void join_probe_begin(JoinNode *jn, VecBatch *pbatch);
+static VecBatch *join_probe_emit(JoinNode *jn);
 
 /* FNV-1a constants (must match hash.c) */
 #define FNV_OFFSET 14695981039346656037ULL
@@ -54,38 +56,37 @@ static JoinHT jht_create(int64_t n_build_rows) {
        column. */
     int64_t next_len = n_build_rows > 0 ? n_build_rows : 1;
     jht.n_slots = n_slots;
-    jht.head = (int64_t *)malloc((size_t)n_slots * sizeof(int64_t));
-    jht.slot_hash = (uint64_t *)malloc((size_t)n_slots * sizeof(uint64_t));
+    jht.slots = (JoinSlot *)malloc((size_t)n_slots * sizeof(JoinSlot));
     jht.build_next = (int64_t *)malloc((size_t)next_len * sizeof(int64_t));
     jht.n_build = n_build_rows;
-    if (!jht.head || !jht.slot_hash || !jht.build_next)
+    if (!jht.slots || !jht.build_next)
         vectra_error("alloc failed for join hash table");
-    memset(jht.head, -1, (size_t)n_slots * sizeof(int64_t));
+    memset(jht.slots, 0xFF, (size_t)n_slots * sizeof(JoinSlot));
     memset(jht.build_next, -1, (size_t)next_len * sizeof(int64_t));
     return jht;
 }
 
 static void jht_free(JoinHT *jht) {
-    free(jht->head);    jht->head = NULL;
-    free(jht->slot_hash); jht->slot_hash = NULL;
+    free(jht->slots);      jht->slots = NULL;
     free(jht->build_next); jht->build_next = NULL;
 }
 
 static void jht_insert(JoinHT *jht, uint64_t hash, int64_t build_row) {
-    int64_t mask = jht->n_slots - 1;
-    int64_t slot = (int64_t)(hash & (uint64_t)mask);
+    uint64_t mask = (uint64_t)jht->n_slots - 1;
+    uint64_t s = hash & mask;
     for (;;) {
-        if (jht->head[slot] == -1) {
-            jht->head[slot] = build_row;
-            jht->slot_hash[slot] = hash;
+        JoinSlot *slot = &jht->slots[s];
+        if (slot->head < 0) {
+            slot->hash = hash;
+            slot->head = build_row;
             return;
         }
-        if (jht->slot_hash[slot] == hash) {
-            jht->build_next[build_row] = jht->head[slot];
-            jht->head[slot] = build_row;
+        if (slot->hash == hash) {
+            jht->build_next[build_row] = slot->head;
+            slot->head = build_row;
             return;
         }
-        slot = (slot + 1) & mask;
+        s = (s + 1) & mask;
     }
 }
 
@@ -158,28 +159,6 @@ static int join_keys_equal(const VecArray *probe_cols, const int *probe_key_idx,
     return 1;
 }
 
-static int64_t jht_probe(const JoinHT *jht, uint64_t hash,
-                          const VecArray *probe_cols, const int *probe_key_idx,
-                          const VecArray *build_cols, const int *build_key_idx,
-                          int n_keys, int64_t probe_row, int na_matches) {
-    int64_t mask = jht->n_slots - 1;
-    int64_t slot = (int64_t)(hash & (uint64_t)mask);
-    for (;;) {
-        if (jht->head[slot] == -1) return -1;
-        if (jht->slot_hash[slot] == hash) {
-            int64_t br = jht->head[slot];
-            while (br >= 0) {
-                if (join_keys_equal(probe_cols, probe_key_idx,
-                                    build_cols, build_key_idx,
-                                    n_keys, probe_row, br, na_matches))
-                    return br;
-                br = jht->build_next[br];
-            }
-        }
-        slot = (slot + 1) & mask;
-    }
-}
-
 static int64_t jht_chain_next(const JoinHT *jht, int64_t build_row,
                                const VecArray *probe_cols, const int *probe_key_idx,
                                const VecArray *build_cols, const int *build_key_idx,
@@ -195,20 +174,73 @@ static int64_t jht_chain_next(const JoinHT *jht, int64_t build_row,
     return -1;
 }
 
-/* ------------------------------------------------------------------ */
-/*  Shared row emitters (one source of truth for probe + BNL paths)    */
-/* ------------------------------------------------------------------ */
+/* Probe rows matched per prefetch group. The slots of a whole group are
+   requested before any is read, then the build keys and chain links of their
+   chain heads, so the cache misses of a group overlap rather than follow one
+   another (group prefetching). */
+#define JOIN_PROBE_GROUP 32
 
-/* Emit left row `lr` (from lcols) x build row `br` (from r_cols). */
-static inline void join_emit_matched(JoinNode *jn, VecArrayBuilder *out,
-                                     const VecArray *lcols, int l_ncols,
-                                     int64_t lr, int64_t br) {
-    for (int c = 0; c < l_ncols; c++)
-        vec_builder_append_one(&out[c], &lcols[c], lr);
-    for (int j = 0; j < jn->r_non_key_count; j++)
-        vec_builder_append_one(&out[l_ncols + j],
-            &jn->r_cols[jn->r_non_key_idx[j]], br);
+/* Probe rows per parallel matching task. */
+#define JOIN_MATCH_BLOCK 4096
+
+static inline void join_prefetch_row(const VecArray *a, int64_t row) {
+    if (a->type == VEC_STRING)
+        VEC_PREFETCH_READ(&a->buf.str.offsets[row]);
+    else
+        VEC_PREFETCH_READ((const char *)a->buf.i8 +
+                          row * (int64_t)vec_type_elem_size(a->type));
 }
+
+/* For each logical probe row in [lo, hi): the first build row with equal keys
+   into first[] (-1 when there is none) and, when `next` is given, the build
+   row that follows it in the chain with equal keys into next[]. Reads the
+   table and the columns of both sides without writing to them, so disjoint
+   ranges run concurrently. */
+static void jht_match_range(const JoinNode *jn, const VecBatch *pbatch,
+                            const VecArray *probe_cols, const uint64_t *phash,
+                            int64_t lo, int64_t hi,
+                            int64_t *first, int64_t *next) {
+    const JoinHT *jht = &jn->jht;
+    const JoinSlot *slots = jht->slots;
+    uint64_t mask = (uint64_t)jht->n_slots - 1;
+    int64_t cand[JOIN_PROBE_GROUP];
+
+    for (int64_t g = lo; g < hi; g += JOIN_PROBE_GROUP) {
+        int64_t ge = g + JOIN_PROBE_GROUP < hi ? g + JOIN_PROBE_GROUP : hi;
+        for (int64_t li = g; li < ge; li++)
+            VEC_PREFETCH_READ(&slots[phash[li] & mask]);
+        for (int64_t li = g; li < ge; li++) {
+            uint64_t h = phash[li];
+            uint64_t s = h & mask;
+            while (slots[s].head >= 0 && slots[s].hash != h) s = (s + 1) & mask;
+            int64_t br = slots[s].head;
+            cand[li - g] = br;
+            if (br < 0) continue;
+            for (int k = 0; k < jn->n_keys; k++)
+                join_prefetch_row(&jn->r_cols[jn->rkey_idx[k]], br);
+            if (next) VEC_PREFETCH_READ(&jht->build_next[br]);
+        }
+        for (int64_t li = g; li < ge; li++) {
+            int64_t pr = vec_batch_physical_row(pbatch, li);
+            int64_t br = cand[li - g];
+            while (br >= 0 &&
+                   !join_keys_equal(probe_cols, jn->lkey_idx,
+                                    jn->r_cols, jn->rkey_idx,
+                                    jn->n_keys, pr, br, jn->na_matches))
+                br = jht->build_next[br];
+            first[li] = br;
+            if (next)
+                next[li] = br < 0 ? -1
+                    : jht_chain_next(jht, br, probe_cols, jn->lkey_idx,
+                                     jn->r_cols, jn->rkey_idx, jn->n_keys, pr,
+                                     jn->na_matches);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Shared row emitters                                                */
+/* ------------------------------------------------------------------ */
 
 /* Emit left row `lr` with NA in every right non-key column (unmatched left). */
 static inline void join_emit_left_only(JoinNode *jn, VecArrayBuilder *out,
@@ -250,7 +282,7 @@ static int *join_build_l_col_rkey(JoinNode *jn, int l_ncols) {
     return m;
 }
 
-/* Coerce probe key columns to the build key types (jht_probe compares same
+/* Coerce probe key columns to the build key types (keys are compared at one
    type). Fills coerced[k] (owned, NULL when no coercion) and returns the column
    array to hash/compare against: pbatch->columns when nothing needed coercion,
    else a fresh hash_cols (returned via *hash_cols_out) that the caller frees
@@ -289,7 +321,8 @@ static void join_free_probe_keys(JoinNode *jn, VecArray **coerced,
 }
 
 /* Finish output builders into a VecBatch (NULL when empty), naming columns from
-   the join's output schema. Shared by the probe, merge, finalize, BNL paths. */
+   the join's output schema. Shared by the merge, finalize and BNL finalize
+   paths. */
 static VecBatch *join_finish_out(JoinNode *jn, VecArrayBuilder *out,
                                  int out_ncols) {
     int64_t n = out[0].length;
@@ -344,7 +377,8 @@ static void join_coerce_build_keys(JoinNode *jn) {
 }
 
 /* Build jn->jht over the current jn->r_cols (r_nrows rows). Parallel hashing,
-   serial insert. Shared by the resident build and the per-block BNL build. */
+   serial insert with the slot of a later row requested ahead of its turn.
+   Shared by the resident build and the per-block BNL build. */
 static void jht_build_from_rcols(JoinNode *jn, int64_t r_nrows) {
     jn->jht = jht_create(r_nrows);   /* n_build == r_nrows, 0 for an empty build */
     uint64_t *build_hashes = (uint64_t *)malloc(
@@ -356,8 +390,13 @@ static void jht_build_from_rcols(JoinNode *jn, int64_t r_nrows) {
     for (int64_t r = 0; r < r_nrows; r++)
         build_hashes[r] = hash_join_key(jn->r_cols, jn->rkey_idx,
                                          jn->n_keys, r);
-    for (int64_t r = 0; r < r_nrows; r++)
+    uint64_t mask = (uint64_t)jn->jht.n_slots - 1;
+    for (int64_t r = 0; r < r_nrows; r++) {
+        if (r + JOIN_PROBE_GROUP < r_nrows)
+            VEC_PREFETCH_READ(
+                &jn->jht.slots[build_hashes[r + JOIN_PROBE_GROUP] & mask]);
         jht_insert(&jn->jht, build_hashes[r], r);
+    }
     free(build_hashes);
 }
 
@@ -377,13 +416,13 @@ static void jht_build_from_rcols(JoinNode *jn, int64_t r_nrows) {
 #define JOIN_MAX_SPILL_DEPTH 3
 
 /* Bytes a resident build of n rows allocates beyond its columns: for a hash
-   join the slot arrays (head + slot_hash), the chain array and the transient
+   join the slot array, the chain array and the transient
    per-row hash array jht_build_from_rcols fills before inserting (a merge
    join builds none of them); full_join's matched bitset either way. */
 static int64_t jht_resident_bytes(const JoinNode *jn, int64_t n) {
     int64_t bytes = jn->kind == JOIN_FULL ? (n + 7) / 8 : 0;
     if (!jn->use_merge)
-        bytes += jht_slots(n) * (int64_t)(sizeof(int64_t) + sizeof(uint64_t))
+        bytes += jht_slots(n) * (int64_t)sizeof(JoinSlot)
                + (n > 0 ? n : 1) * (int64_t)sizeof(int64_t)
                + n * (int64_t)sizeof(uint64_t);
     return bytes;
@@ -596,6 +635,13 @@ static VecNode *make_partition_join(JoinNode *jn, int p) {
     vec_node_clear_budgeted(&sj->base);
     vec_mem_acct_rebind(&sj->mem, jn->mem.grant);
     sj->spill_depth = jn->spill_depth + 1;
+    /* The partition files hold the children's columns in order, so the sub-join
+       emits this join's layout; it carries this join's column names as well. */
+    for (int c = 0; c < sj->base.output_schema.n_cols; c++) {
+        free(sj->base.output_schema.col_names[c]);
+        sj->base.output_schema.col_names[c] =
+            vec_strdup(jn->base.output_schema.col_names[c]);
+    }
     return (VecNode *)sj;
 }
 
@@ -701,7 +747,7 @@ static void bnl_free_block(JoinNode *jn) {
         free(jn->r_cols);
         jn->r_cols = NULL;
     }
-    if (jn->jht.head) jht_free(&jn->jht);
+    if (jn->jht.slots) jht_free(&jn->jht);
     vec_mem_set(&jn->mem, 0);
 }
 
@@ -745,93 +791,21 @@ static int64_t bnl_load_block(JoinNode *jn) {
     return nrows;
 }
 
-/* Probe one probe batch against the current build block. Emits matched pairs
-   for inner/left/full; records probe-matched (non-inner) and build-matched
-   (full) into the global bitsets. Advances jn->bnl_pbase. NULL when empty. */
-/* Set up the resumable cursor for one BNL probe batch (owns pbatch). */
-static void bnl_probe_load(JoinNode *jn, VecBatch *pbatch) {
-    memset(jn->bnl_pcoerced, 0, sizeof(jn->bnl_pcoerced));
-    jn->bnl_phcols = NULL;
-    jn->bnl_pcols = join_coerce_probe_keys(jn, pbatch, jn->bnl_pcoerced,
-                                           &jn->bnl_phcols);
-    jn->bnl_pb = pbatch;
-    jn->bnl_probe_li = 0;
-    jn->bnl_chain_br = -1;
-}
-
-/* Early teardown of an in-flight BNL probe batch (consumer stopped mid-batch).
-   The normal completion path in bnl_probe_emit advances bnl_pbase itself. */
-static void bnl_probe_drain(JoinNode *jn) {
-    if (!jn->bnl_pb) return;
-    join_free_probe_keys(jn, jn->bnl_pcoerced, jn->bnl_phcols);
-    jn->bnl_pcols = NULL; jn->bnl_phcols = NULL;
-    vec_batch_free(jn->bnl_pb); jn->bnl_pb = NULL;
-}
-
-/* Emit up to JOIN_PROBE_EMIT_MAX rows for the active BNL probe batch against the
-   current build block, resuming mid-chain. Returns a batch when the cap is hit
-   (batch stays active) or when the batch completes (drained; maybe NULL). */
-static VecBatch *bnl_probe_emit(JoinNode *jn) {
-    VecBatch *pbatch = jn->bnl_pb;
-    int l_ncols = jn->left->output_schema.n_cols;
-    int out_ncols = jn->base.output_schema.n_cols;
+/* Start probing `pbatch` (owned from here on) against the current build
+   block: record which of its rows found a match there in the global
+   probe-matched bitset (non-inner kinds) and advance the probe-row ordinal
+   past the batch. join_probe_emit then yields the matched pairs. */
+static void bnl_probe_begin(JoinNode *jn, VecBatch *pbatch) {
     int64_t p_logical = vec_batch_logical_rows(pbatch);
-    VecArray *probe_cols = jn->bnl_pcols;
-    VecArrayBuilder *out = join_alloc_out(jn, out_ncols, JOIN_PROBE_EMIT_MAX);
-
-    while (jn->bnl_probe_li < p_logical) {
-        int64_t li = jn->bnl_probe_li;
-        int64_t pr = vec_batch_physical_row(pbatch, li);
-        int64_t gord = jn->bnl_pbase + li;
-        int resuming = (jn->bnl_chain_br >= 0);
-        int64_t br;
-        if (resuming) {
-            br = jn->bnl_chain_br;
-        } else {
-            uint64_t h = hash_join_key(probe_cols, jn->lkey_idx, jn->n_keys, pr);
-            br = jht_probe(&jn->jht, h, probe_cols, jn->lkey_idx,
-                           jn->r_cols, jn->rkey_idx, jn->n_keys, pr, jn->na_matches);
-            if (br >= 0 && jn->kind != JOIN_INNER)
-                jn->bnl_pmatched[gord >> 3] |= (uint8_t)(1 << (gord & 7));
+    join_probe_begin(jn, pbatch);
+    if (jn->kind != JOIN_INNER) {
+        for (int64_t li = 0; li < p_logical; li++) {
+            if (jn->probe_first[li] < 0) continue;
+            int64_t gord = jn->bnl_pbase + li;
+            jn->bnl_pmatched[gord >> 3] |= (uint8_t)(1 << (gord & 7));
         }
-
-        if (jn->kind == JOIN_INNER || jn->kind == JOIN_LEFT ||
-            jn->kind == JOIN_FULL) {
-            while (br >= 0) {
-                if (jn->kind == JOIN_FULL) {
-                    int64_t gbr = jn->bnl_block_base + br;
-                    jn->bnl_bmatched[gbr >> 3] |= (uint8_t)(1 << (gbr & 7));
-                }
-                join_emit_matched(jn, out, pbatch->columns, l_ncols, pr, br);
-                br = jht_chain_next(&jn->jht, br, probe_cols, jn->lkey_idx,
-                                    jn->r_cols, jn->rkey_idx, jn->n_keys, pr,
-                                    jn->na_matches);
-                if (out[0].length >= JOIN_PROBE_EMIT_MAX) {
-                    if (br < 0) {
-                        /* Chain exhausted exactly at the cap: this row is done.
-                           Advance so the next call starts a fresh probe rather
-                           than re-emitting this chain. */
-                        jn->bnl_probe_li++;
-                        jn->bnl_chain_br = -1;
-                    } else {
-                        jn->bnl_chain_br = br;   /* resume mid-chain next call */
-                    }
-                    return join_finish_out(jn, out, out_ncols);
-                }
-            }
-        }
-        /* semi/anti: only the pmatched bit; output happens in finalize */
-        jn->bnl_probe_li++;
-        jn->bnl_chain_br = -1;
     }
-
-    /* Batch done against this block: advance the global ordinal and drain. */
     jn->bnl_pbase += p_logical;
-    join_free_probe_keys(jn, jn->bnl_pcoerced, jn->bnl_phcols);
-    jn->bnl_pcols = NULL; jn->bnl_phcols = NULL;
-    VecBatch *res = join_finish_out(jn, out, out_ncols);
-    vec_batch_free(jn->bnl_pb); jn->bnl_pb = NULL;
-    return res;
 }
 
 /* Finalize probe-side output from a full probe re-scan: left/full emit unmatched
@@ -905,7 +879,7 @@ static VecBatch *join_bnl_next_batch(JoinNode *jn) {
             continue;
         }
         if (jn->bnl_stage == 1) {                 /* probe current block */
-            if (jn->bnl_pb == NULL) {
+            if (jn->probe_cur == NULL) {
                 VecBatch *pb = jn->bnl_pscan->next_batch(jn->bnl_pscan);
                 if (!pb) {                        /* block's probe pass done */
                     jn->bnl_pscan->free_node(jn->bnl_pscan); jn->bnl_pscan = NULL;
@@ -914,9 +888,9 @@ static VecBatch *join_bnl_next_batch(JoinNode *jn) {
                     jn->bnl_stage = 0;
                     continue;
                 }
-                bnl_probe_load(jn, pb);
+                bnl_probe_begin(jn, pb);
             }
-            VecBatch *out = bnl_probe_emit(jn);   /* bounded, resumes mid-chain */
+            VecBatch *out = join_probe_emit(jn);  /* bounded, resumes mid-chain */
             if (out) return out;
             continue;
         }
@@ -948,14 +922,28 @@ static VecBatch *join_bnl_next_batch(JoinNode *jn) {
     }
 }
 
+/* 1 when every key pair has the same type on both sides. */
+static int join_keys_same_type(const JoinNode *jn) {
+    const VecSchema *ls = &jn->left->output_schema;
+    const VecSchema *rs = &jn->right->output_schema;
+    for (int k = 0; k < jn->n_keys; k++)
+        if (ls->col_types[jn->lkey_idx[k]] != rs->col_types[jn->rkey_idx[k]])
+            return 0;
+    return 1;
+}
+
 static void join_build(JoinNode *jn) {
     const VecSchema *rschema = &jn->right->output_schema;
     jn->r_ncols = rschema->n_cols;
 
     /* Both sides sorted on the join keys: merge join, which needs no hash
        table. Decided from the children's metadata before the build, so the
-       build reserves only what it will allocate. */
-    if (child_sorted_on_keys(jn->left, jn->lkey_idx, jn->n_keys) &&
+       build reserves only what it will allocate. The merge compares the left
+       batch's key values with the build side's in place, so each key pair must
+       have one type; keys of different types take the hash path, which
+       coerces the probe keys. */
+    if (join_keys_same_type(jn) &&
+        child_sorted_on_keys(jn->left, jn->lkey_idx, jn->n_keys) &&
         child_sorted_on_keys(jn->right, jn->rkey_idx, jn->n_keys)) {
         jn->use_merge = 1;
     }
@@ -1026,16 +1014,20 @@ static void join_build(JoinNode *jn) {
 /* ------------------------------------------------------------------ */
 
 /*
- * Streaming probe: process a single pre-fetched probe batch against the
- * hash table. Returns the output batch (may be NULL if output is empty,
- * e.g. anti_join where all rows matched). Caller owns pbatch lifetime.
+ * Streaming probe, one left batch at a time. The batch is first matched
+ * against the hash table as a whole (join_probe_begin: per probe row the
+ * first and second matching build rows, found in parallel), then its output
+ * is emitted in chunks of at most JOIN_PROBE_EMIT_MAX rows
+ * (join_probe_emit): the chunk's (probe row, build row) pairs are listed
+ * serially, walking chains for keys with several build rows, and the output
+ * columns are gathered from the pairs column by column.
  *
  * Lifetime contract:
  *   - Build side (r_cols) is owned by JoinNode and persists across calls.
- *   - Probe batch (pbatch) is read but NOT freed; caller frees it.
- *   - Output is built via vec_builder_append_one/na which deep-copy values.
+ *   - The probe batch is owned by the cursor until its last chunk is out.
+ *   - Output columns are deep copies.
  *   - For left_join: unmatched probe rows are emitted after all matches
- *     for the batch, using a per-batch `matched` bitset.
+ *     for the batch.
  */
 /* Specialized 1-key hash functions: avoid generic dispatch per row */
 static inline uint64_t hash_i64(int64_t val) {
@@ -1065,79 +1057,54 @@ static inline uint64_t hash_string(const char *data, int64_t off, int64_t end) {
     return h;
 }
 
-/* Load the next probe batch and set up cached, resumable probe state. Returns 0
-   if the left child is exhausted (nothing loaded), 1 if a batch is now active. */
-static int join_probe_load(JoinNode *jn) {
-    VecBatch *pbatch = jn->left->next_batch(jn->left);
-    if (!pbatch) return 0;
+/* Hash of the join key of every logical row of pbatch (caller frees). */
+static uint64_t *join_hash_probe_keys(const JoinNode *jn, const VecBatch *pbatch,
+                                      const VecArray *probe_cols) {
     int64_t p_logical = vec_batch_logical_rows(pbatch);
-
-    /* Build coerced probe key columns for hashing/comparison.
-       The batch itself stays untouched (originals used for output). */
-    memset(jn->probe_coerced, 0, sizeof(jn->probe_coerced));
-    VecArray *hash_cols = NULL;
-    VecArray *probe_cols = join_coerce_probe_keys(jn, pbatch,
-                                                  jn->probe_coerced, &hash_cols);
-
-    /* Vectorized pre-hash: compute hashes for logical rows only */
     uint64_t *phash = (uint64_t *)malloc(
         (size_t)(p_logical > 0 ? p_logical : 1) * sizeof(uint64_t));
     if (!phash) vectra_error("alloc failed for probe hash array");
 
-    /* Fast path: 1-key with specialized hash to avoid per-row dispatch.
-       Each loop is embarrassingly parallel — phash[li] depends only on
-       read-only input arrays, so we parallelize with OpenMP. */
-    if (jn->n_keys == 1) {
-        const VecArray *pkey = &probe_cols[jn->lkey_idx[0]];
-        switch (pkey->type) {
-        case VEC_INT64:
-            #ifdef _OPENMP
-            #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
-            #endif
-            for (int64_t li = 0; li < p_logical; li++) {
-                int64_t pi = vec_batch_physical_row(pbatch, li);
-                phash[li] = vec_array_is_valid(pkey, pi)
-                    ? hash_i64(pkey->buf.i64[pi])
-                    : (FNV_OFFSET ^ 0xFF);
-            }
-            break;
-        case VEC_DOUBLE:
-            #ifdef _OPENMP
-            #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
-            #endif
-            for (int64_t li = 0; li < p_logical; li++) {
-                int64_t pi = vec_batch_physical_row(pbatch, li);
-                phash[li] = vec_array_is_valid(pkey, pi)
-                    ? hash_dbl(pkey->buf.dbl[pi])
-                    : (FNV_OFFSET ^ 0xFF);
-            }
-            break;
-        case VEC_STRING:
-            #ifdef _OPENMP
-            #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
-            #endif
-            for (int64_t li = 0; li < p_logical; li++) {
-                int64_t pi = vec_batch_physical_row(pbatch, li);
-                phash[li] = vec_array_is_valid(pkey, pi)
-                    ? hash_string(pkey->buf.str.data,
-                               pkey->buf.str.offsets[pi],
-                               pkey->buf.str.offsets[pi + 1])
-                    : (FNV_OFFSET ^ 0xFF);
-            }
-            break;
-        default:
-            #ifdef _OPENMP
-            #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
-            #endif
-            for (int64_t li = 0; li < p_logical; li++) {
-                int64_t pi = vec_batch_physical_row(pbatch, li);
-                phash[li] = hash_join_key(probe_cols, jn->lkey_idx,
-                                           jn->n_keys, pi);
-            }
-            break;
+    /* One key of a common type hashes without the per-row type dispatch. */
+    const VecArray *pkey = &probe_cols[jn->lkey_idx[0]];
+    VecType single = jn->n_keys == 1 ? pkey->type : VEC_BOOL;
+    switch (single) {
+    case VEC_INT64:
+        #ifdef _OPENMP
+        #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
+        #endif
+        for (int64_t li = 0; li < p_logical; li++) {
+            int64_t pi = vec_batch_physical_row(pbatch, li);
+            phash[li] = vec_array_is_valid(pkey, pi)
+                ? hash_i64(pkey->buf.i64[pi])
+                : (FNV_OFFSET ^ 0xFF);
         }
-    } else {
-        /* Generic composite key hash */
+        break;
+    case VEC_DOUBLE:
+        #ifdef _OPENMP
+        #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
+        #endif
+        for (int64_t li = 0; li < p_logical; li++) {
+            int64_t pi = vec_batch_physical_row(pbatch, li);
+            phash[li] = vec_array_is_valid(pkey, pi)
+                ? hash_dbl(pkey->buf.dbl[pi])
+                : (FNV_OFFSET ^ 0xFF);
+        }
+        break;
+    case VEC_STRING:
+        #ifdef _OPENMP
+        #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
+        #endif
+        for (int64_t li = 0; li < p_logical; li++) {
+            int64_t pi = vec_batch_physical_row(pbatch, li);
+            phash[li] = vec_array_is_valid(pkey, pi)
+                ? hash_string(pkey->buf.str.data,
+                           pkey->buf.str.offsets[pi],
+                           pkey->buf.str.offsets[pi + 1])
+                : (FNV_OFFSET ^ 0xFF);
+        }
+        break;
+    default:
         #ifdef _OPENMP
         #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
         #endif
@@ -1146,123 +1113,186 @@ static int join_probe_load(JoinNode *jn) {
             phash[li] = hash_join_key(probe_cols, jn->lkey_idx,
                                        jn->n_keys, pi);
         }
+        break;
     }
+    return phash;
+}
 
-    /* Left/full track which probe rows matched (for the unmatched-emit phase). */
-    uint8_t *probe_matched = NULL;
-    if (jn->kind == JOIN_LEFT || jn->kind == JOIN_FULL) {
-        int64_t nbytes = (p_logical + 7) / 8;
-        probe_matched = (uint8_t *)calloc(nbytes > 0 ? (size_t)nbytes : 1, 1);
+/* Make `pbatch` (owned from here on) the active probe batch: match every one
+   of its rows against the hash table and reset the emit cursor. */
+static void join_probe_begin(JoinNode *jn, VecBatch *pbatch) {
+    int64_t p_logical = vec_batch_logical_rows(pbatch);
+
+    /* Coerced key columns serve hashing and comparison; the batch itself
+       stays untouched (its columns are the output's). */
+    memset(jn->probe_coerced, 0, sizeof(jn->probe_coerced));
+    VecArray *hash_cols = NULL;
+    VecArray *probe_cols = join_coerce_probe_keys(jn, pbatch,
+                                                  jn->probe_coerced, &hash_cols);
+    uint64_t *phash = join_hash_probe_keys(jn, pbatch, probe_cols);
+
+    /* Semi and anti joins only ask whether a probe row has a match. */
+    int chains = jn->kind != JOIN_SEMI && jn->kind != JOIN_ANTI;
+    size_t len = (size_t)(p_logical > 0 ? p_logical : 1) * sizeof(int64_t);
+    int64_t *first = (int64_t *)malloc(len);
+    int64_t *next = chains ? (int64_t *)malloc(len) : NULL;
+    if (!first || (chains && !next))
+        vectra_error("alloc failed for probe match arrays");
+
+    int64_t n_blocks = (p_logical + JOIN_MATCH_BLOCK - 1) / JOIN_MATCH_BLOCK;
+    #ifdef _OPENMP
+    #pragma omp parallel for if(p_logical > VEC_OMP_THRESHOLD) schedule(static)
+    #endif
+    for (int64_t b = 0; b < n_blocks; b++) {
+        int64_t lo = b * JOIN_MATCH_BLOCK;
+        int64_t hi = lo + JOIN_MATCH_BLOCK < p_logical ? lo + JOIN_MATCH_BLOCK
+                                                       : p_logical;
+        jht_match_range(jn, pbatch, probe_cols, phash, lo, hi, first, next);
     }
+    free(phash);
 
     jn->probe_cur = pbatch;
     jn->probe_cols = probe_cols;
     jn->probe_hash_cols = hash_cols;
-    jn->probe_hash = phash;
-    jn->probe_matched = probe_matched;
+    jn->probe_first = first;
+    jn->probe_next = next;
     jn->probe_li = 0;
     jn->probe_chain_br = -1;
     jn->probe_phase = 0;
     jn->probe_unmatched_li = 0;
-    return 1;
 }
 
 /* Free the cached state for the current probe batch. */
 static void join_probe_drain(JoinNode *jn) {
-    free(jn->probe_hash);    jn->probe_hash = NULL;
-    free(jn->probe_matched); jn->probe_matched = NULL;
+    free(jn->probe_first); jn->probe_first = NULL;
+    free(jn->probe_next);  jn->probe_next = NULL;
     join_free_probe_keys(jn, jn->probe_coerced, jn->probe_hash_cols);
     jn->probe_cols = NULL;
     jn->probe_hash_cols = NULL;
     if (jn->probe_cur) { vec_batch_free(jn->probe_cur); jn->probe_cur = NULL; }
 }
 
-/* Emit up to JOIN_PROBE_EMIT_MAX output rows from the active probe batch,
-   resuming from the saved cursor. Returns a batch when the cap is hit (batch
-   stays active for the next call) or when the batch completes (state drained;
-   possibly NULL if the final chunk is empty, in which case the caller reloads).
-   The mid-chain resume is what bounds the many-to-many cross product. */
-static VecBatch *join_probe_emit(JoinNode *jn) {
-    VecBatch *pbatch = jn->probe_cur;
-    const VecSchema *lschema = &jn->left->output_schema;
-    int l_ncols = lschema->n_cols;
-    int out_ncols = jn->base.output_schema.n_cols;
+/* List up to JOIN_PROBE_EMIT_MAX output rows of the active probe batch as
+   pairs, resuming from the saved cursor: lidx[i] is the physical probe row,
+   ridx[i] the build row or -1 for a row without right-side values. Returns the
+   number of pairs and leaves probe_phase at 2 once the batch has nothing more
+   to give. The mid-chain resume is what bounds the many-to-many cross product.
+
+   The block-nested-loop probe sees one build block at a time, so the rows that
+   depend on a probe row's matches across all blocks (semi and anti output,
+   the unmatched rows of left and full joins) are left to its finalize pass. */
+static int64_t join_probe_pairs(JoinNode *jn, int64_t *lidx, int64_t *ridx) {
+    const VecBatch *pbatch = jn->probe_cur;
     int64_t p_logical = vec_batch_logical_rows(pbatch);
-    VecArray *probe_cols = jn->probe_cols;
-    VecArrayBuilder *out = join_alloc_out(jn, out_ncols, JOIN_PROBE_EMIT_MAX);
+    int chains = jn->kind != JOIN_SEMI && jn->kind != JOIN_ANTI;
+    int outer = jn->kind == JOIN_LEFT || jn->kind == JOIN_FULL;
+    uint8_t *bmatched = jn->kind != JOIN_FULL ? NULL
+                      : jn->bnl ? jn->bnl_bmatched : jn->build_matched;
+    int64_t bbase = jn->bnl ? jn->bnl_block_base : 0;
+    int64_t n = 0;
 
-    /* Phase 0: match probe rows against the build hash table. */
-    while (jn->probe_phase == 0 && jn->probe_li < p_logical) {
-        int64_t li = jn->probe_li;
-        int64_t pr = vec_batch_physical_row(pbatch, li);
-        int resuming = (jn->probe_chain_br >= 0);
-        int64_t br = resuming
-            ? jn->probe_chain_br
-            : jht_probe(&jn->jht, jn->probe_hash[li], probe_cols, jn->lkey_idx,
-                        jn->r_cols, jn->rkey_idx, jn->n_keys, pr, jn->na_matches);
-
-        if (jn->kind == JOIN_SEMI) {
-            if (br >= 0) join_emit_left_only(jn, out, pbatch->columns, l_ncols, pr);
-            jn->probe_li++; jn->probe_chain_br = -1;
-        } else if (jn->kind == JOIN_ANTI) {
-            if (br < 0) join_emit_left_only(jn, out, pbatch->columns, l_ncols, pr);
-            jn->probe_li++; jn->probe_chain_br = -1;
-        } else {
-            /* INNER / LEFT / FULL: walk the whole build chain for this key. */
-            if (!resuming && br >= 0 &&
-                (jn->kind == JOIN_LEFT || jn->kind == JOIN_FULL))
-                jn->probe_matched[li / 8] |= (uint8_t)(1 << (li % 8));
-            while (br >= 0) {
-                if (jn->kind == JOIN_FULL)
-                    jn->build_matched[br / 8] |= (uint8_t)(1 << (br % 8));
-                join_emit_matched(jn, out, pbatch->columns, l_ncols, pr, br);
-                br = jht_chain_next(&jn->jht, br, probe_cols, jn->lkey_idx,
-                                    jn->r_cols, jn->rkey_idx, jn->n_keys, pr,
-                                    jn->na_matches);
-                if (out[0].length >= JOIN_PROBE_EMIT_MAX) {
-                    if (br < 0) {
-                        /* Chain exhausted exactly at the cap: this row is done.
-                           Advance so the next call starts a fresh probe rather
-                           than re-emitting this chain (br == -1 is also the
-                           not-resuming sentinel, so it must not be left here
-                           with probe_li unadvanced). */
-                        jn->probe_li++;
-                        jn->probe_chain_br = -1;
-                    } else {
-                        jn->probe_chain_br = br;   /* resume mid-chain next call */
-                    }
-                    return join_finish_out(jn, out, out_ncols);
-                }
-            }
-            jn->probe_li++; jn->probe_chain_br = -1;
-        }
-        if (out[0].length >= JOIN_PROBE_EMIT_MAX)
-            return join_finish_out(jn, out, out_ncols);
-    }
-
-    /* Phase 0 done: non-outer joins finish this batch here. */
     if (jn->probe_phase == 0) {
-        if (jn->kind == JOIN_LEFT || jn->kind == JOIN_FULL) {
-            jn->probe_phase = 1;   /* fall through to the unmatched-emit phase */
-        } else {
-            VecBatch *res = join_finish_out(jn, out, out_ncols);
-            join_probe_drain(jn);
-            return res;
+        while (jn->probe_li < p_logical && n < JOIN_PROBE_EMIT_MAX) {
+            int64_t li = jn->probe_li;
+            int64_t pr = vec_batch_physical_row(pbatch, li);
+            if (!chains) {
+                int matched = jn->probe_first[li] >= 0;
+                if (!jn->bnl && matched == (jn->kind == JOIN_SEMI)) {
+                    lidx[n] = pr; ridx[n] = -1; n++;
+                }
+                jn->probe_li++;
+                continue;
+            }
+            int walking = jn->probe_chain_br >= 0;
+            int64_t br = walking ? jn->probe_chain_br : jn->probe_first[li];
+            while (br >= 0 && n < JOIN_PROBE_EMIT_MAX) {
+                if (bmatched) {
+                    int64_t gbr = bbase + br;
+                    bmatched[gbr >> 3] |= (uint8_t)(1 << (gbr & 7));
+                }
+                lidx[n] = pr; ridx[n] = br; n++;
+                br = walking
+                    ? jht_chain_next(&jn->jht, br, jn->probe_cols, jn->lkey_idx,
+                                     jn->r_cols, jn->rkey_idx, jn->n_keys, pr,
+                                     jn->na_matches)
+                    : jn->probe_next[li];
+                walking = 1;
+            }
+            if (br >= 0) {               /* cap reached mid-chain */
+                jn->probe_chain_br = br;
+                return n;
+            }
+            jn->probe_li++;
+            jn->probe_chain_br = -1;
         }
+        if (jn->probe_li < p_logical) return n;
+        jn->probe_phase = (outer && !jn->bnl) ? 1 : 2;
     }
 
-    /* Phase 1 (left/full): emit unmatched probe rows with NA right columns. */
-    while (jn->probe_unmatched_li < p_logical) {
-        int64_t li = jn->probe_unmatched_li++;
-        if (jn->probe_matched[li / 8] & (1 << (li % 8))) continue;
-        int64_t pr = vec_batch_physical_row(pbatch, li);
-        join_emit_left_only(jn, out, pbatch->columns, l_ncols, pr);
-        if (out[0].length >= JOIN_PROBE_EMIT_MAX)
-            return join_finish_out(jn, out, out_ncols);
+    if (jn->probe_phase == 1) {
+        while (jn->probe_unmatched_li < p_logical && n < JOIN_PROBE_EMIT_MAX) {
+            int64_t li = jn->probe_unmatched_li++;
+            if (jn->probe_first[li] >= 0) continue;
+            lidx[n] = vec_batch_physical_row(pbatch, li); ridx[n] = -1; n++;
+        }
+        if (jn->probe_unmatched_li >= p_logical) jn->probe_phase = 2;
     }
-    VecBatch *res = join_finish_out(jn, out, out_ncols);
-    join_probe_drain(jn);
-    return res;
+    return n;
+}
+
+/* Output batch of n rows from row pairs: the left columns hold probe row
+   lidx[i] of lcols, the right columns build row ridx[i] (NA where negative).
+   Fixed-width columns are filled in one parallel region over
+   (column, VEC_GATHER_BLOCK rows) tasks; string columns serially. */
+static VecBatch *join_gather_pairs(const JoinNode *jn, const VecArray *lcols,
+                                   const int64_t *lidx, const int64_t *ridx,
+                                   int64_t n) {
+    int l_ncols = jn->left->output_schema.n_cols;
+    int out_ncols = jn->base.output_schema.n_cols;
+    VecBatch *out = vec_batch_alloc(out_ncols, n);
+    const VecArray **src = (const VecArray **)malloc(
+        (size_t)out_ncols * sizeof(const VecArray *));
+    if (!src) vectra_error("alloc failed for join output columns");
+    for (int c = 0; c < out_ncols; c++) {
+        src[c] = c < l_ncols ? &lcols[c]
+                             : &jn->r_cols[jn->r_non_key_idx[c - l_ncols]];
+        out->columns[c] = src[c]->type == VEC_STRING
+            ? vec_array_gather_strings(src[c], c < l_ncols ? lidx : ridx, n)
+            : vec_array_alloc(src[c]->type, n);
+        out->col_names[c] = vec_strdup(jn->base.output_schema.col_names[c]);
+    }
+
+    int64_t n_blocks = (n + VEC_GATHER_BLOCK - 1) / VEC_GATHER_BLOCK;
+    int64_t n_tasks = n_blocks * out_ncols;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n * out_ncols > VEC_OMP_THRESHOLD)
+    #endif
+    for (int64_t t = 0; t < n_tasks; t++) {
+        int c = (int)(t / n_blocks);
+        if (src[c]->type == VEC_STRING) continue;
+        int64_t lo = (t % n_blocks) * VEC_GATHER_BLOCK;
+        int64_t hi = lo + VEC_GATHER_BLOCK < n ? lo + VEC_GATHER_BLOCK : n;
+        vec_array_gather_range(&out->columns[c], src[c],
+                               c < l_ncols ? lidx : ridx, lo, hi);
+    }
+    free(src);
+    return out;
+}
+
+/* Next output chunk of the active probe batch, at most JOIN_PROBE_EMIT_MAX
+   rows. NULL when the chunk is empty; the batch is drained (probe_cur NULL)
+   once it has nothing more to give, and the caller then loads the next one. */
+static VecBatch *join_probe_emit(JoinNode *jn) {
+    int64_t *lidx = (int64_t *)malloc(JOIN_PROBE_EMIT_MAX * sizeof(int64_t));
+    int64_t *ridx = (int64_t *)malloc(JOIN_PROBE_EMIT_MAX * sizeof(int64_t));
+    if (!lidx || !ridx) vectra_error("alloc failed for join row pairs");
+    int64_t n = join_probe_pairs(jn, lidx, ridx);
+    VecBatch *out = n > 0
+        ? join_gather_pairs(jn, jn->probe_cur->columns, lidx, ridx, n) : NULL;
+    free(lidx);
+    free(ridx);
+    if (jn->probe_phase == 2) join_probe_drain(jn);
+    return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1637,9 +1667,9 @@ static VecBatch *join_finalize(JoinNode *jn) {
  * Lifetime contract:
  *   - Build side (r_cols, jht) is owned by JoinNode, allocated during BUILD
  *     phase, freed in join_free.
- *   - Probe batches are pulled one at a time from left child and consumed
- *     within a single next_batch call.
- *   - Output batches are built via deep-copying (vec_builder_append_one/na).
+ *   - Probe batches are pulled one at a time from left child; one batch's
+ *     output may span several next_batch calls.
+ *   - Output batches are deep copies.
  *   - For full_join, build_matched bitset persists across probe calls and
  *     is consumed during FINALIZE.
  */
@@ -1690,11 +1720,14 @@ static VecBatch *join_next_batch(VecNode *self) {
        bounded chunks (join_probe_emit resumes mid-chain, so a hot key cannot
        blow up one output batch). Skip batches whose final chunk is empty. */
     while (jn->state == JSTATE_PROBE) {
-        if (jn->probe_cur == NULL && !join_probe_load(jn)) {
-            /* Left child exhausted */
-            jn->state = (jn->kind == JOIN_FULL) ? JSTATE_FINALIZE
-                                                 : JSTATE_DONE;
-            break;
+        if (jn->probe_cur == NULL) {
+            VecBatch *pbatch = jn->left->next_batch(jn->left);
+            if (!pbatch) {
+                jn->state = (jn->kind == JOIN_FULL) ? JSTATE_FINALIZE
+                                                     : JSTATE_DONE;
+                break;
+            }
+            join_probe_begin(jn, pbatch);
         }
         VecBatch *result = join_probe_emit(jn);
         if (result) return result;
@@ -1718,7 +1751,6 @@ static void join_free(VecNode *self) {
     JoinNode *jn = (JoinNode *)self;
     /* A consumer may stop mid-batch (e.g. head()); free any cached probe state. */
     if (jn->probe_cur) join_probe_drain(jn);
-    if (jn->bnl_pb) bnl_probe_drain(jn);
     jn->left->free_node(jn->left);
     jn->right->free_node(jn->right);
     free(jn->keys);
@@ -1734,7 +1766,7 @@ static void join_free(VecNode *self) {
             vec_array_free(&jn->r_cols[c]);
         free(jn->r_cols);
     }
-    if (jn->jht.head) jht_free(&jn->jht);
+    if (jn->jht.slots) jht_free(&jn->jht);
     if (jn->merge_l_batch) vec_batch_free(jn->merge_l_batch);
     /* Grace-hash spill teardown: any active sub-join, then remaining run-files. */
     if (jn->sub_join) jn->sub_join->free_node(jn->sub_join);
@@ -1768,6 +1800,119 @@ static void join_free(VecNode *self) {
 VEC_TWO_CHILDREN_FN(join_children, JoinNode, left, right)
 VEC_BUDGET_ACCT_FN(join_set_grant, JoinNode, mem)
 
+/* Key column indices and the right columns the join emits (every non-key
+   column; none for semi/anti), read off jn->keys and the right child. */
+static void join_bind_keys(JoinNode *jn) {
+    const VecSchema *rs = &jn->right->output_schema;
+    size_t nk = (size_t)(jn->n_keys > 0 ? jn->n_keys : 1);
+    free(jn->lkey_idx);
+    free(jn->rkey_idx);
+    free(jn->r_non_key_idx);
+    jn->lkey_idx = (int *)malloc(nk * sizeof(int));
+    jn->rkey_idx = (int *)malloc(nk * sizeof(int));
+    jn->r_non_key_idx = NULL;
+    jn->r_non_key_count = 0;
+    if (!jn->lkey_idx || !jn->rkey_idx) vectra_error("alloc failed for join keys");
+    for (int k = 0; k < jn->n_keys; k++) {
+        jn->lkey_idx[k] = jn->keys[k].left_col;
+        jn->rkey_idx[k] = jn->keys[k].right_col;
+    }
+    if (jn->kind == JOIN_SEMI || jn->kind == JOIN_ANTI) return;
+
+    jn->r_non_key_idx = (int *)malloc(
+        (size_t)(rs->n_cols > 0 ? rs->n_cols : 1) * sizeof(int));
+    if (!jn->r_non_key_idx) vectra_error("alloc failed for join columns");
+    for (int c = 0; c < rs->n_cols; c++) {
+        int is_key = 0;
+        for (int k = 0; k < jn->n_keys; k++)
+            if (jn->rkey_idx[k] == c) { is_key = 1; break; }
+        if (!is_key) jn->r_non_key_idx[jn->r_non_key_count++] = c;
+    }
+}
+
+static char *join_suffixed(const char *name, const char *suffix) {
+    size_t len = strlen(name) + strlen(suffix) + 1;
+    char *s = (char *)malloc(len);
+    if (!s) vectra_error("alloc failed for join column name");
+    snprintf(s, len, "%s%s", name, suffix);
+    return s;
+}
+
+/* Output schema as the verb names it: the left columns, then the emitted right
+   columns. A right name that also names a left column takes suffix_y, and that
+   left column suffix_x. */
+static VecSchema join_default_schema(const JoinNode *jn) {
+    const VecSchema *ls = &jn->left->output_schema;
+    const VecSchema *rs = &jn->right->output_schema;
+    int n = ls->n_cols + jn->r_non_key_count;
+    char **names = (char **)calloc((size_t)(n > 0 ? n : 1), sizeof(char *));
+    VecType *types = (VecType *)malloc((size_t)(n > 0 ? n : 1) * sizeof(VecType));
+    if (!names || !types) vectra_error("alloc failed for join schema");
+
+    for (int i = 0; i < ls->n_cols; i++) {
+        names[i] = vec_strdup(ls->col_names[i]);
+        types[i] = ls->col_types[i];
+    }
+    for (int j = 0; j < jn->r_non_key_count; j++) {
+        int c = jn->r_non_key_idx[j];
+        int li = vec_schema_find_col(ls, rs->col_names[c]);
+        if (li >= 0) {
+            names[ls->n_cols + j] = join_suffixed(rs->col_names[c], jn->suffix_y);
+            free(names[li]);
+            names[li] = join_suffixed(ls->col_names[li], jn->suffix_x);
+        } else {
+            names[ls->n_cols + j] = vec_strdup(rs->col_names[c]);
+        }
+        types[ls->n_cols + j] = rs->col_types[c];
+    }
+
+    VecSchema s = vec_schema_create(n, names, types);
+    for (int i = 0; i < n; i++) free(names[i]);
+    free(names);
+    free(types);
+    return s;
+}
+
+/* A full join writes key values of either side into one output column, so a
+   key pair of two numeric types needs one type on both sides: the left input's
+   key columns are cast to the type the pair shares (the build side's are
+   coerced to it when the build is read). Returns `left` itself when no pair
+   differs. */
+static VecNode *join_cast_left_keys(VecNode *left, const VecNode *right,
+                                    int n_keys, const JoinKey *keys) {
+    const VecSchema *ls = &left->output_schema;
+    const VecSchema *rs = &right->output_schema;
+    int n = ls->n_cols, any = 0;
+    VecType *to = (VecType *)malloc((size_t)(n > 0 ? n : 1) * sizeof(VecType));
+    if (!to) vectra_error("alloc failed for join key types");
+    for (int c = 0; c < n; c++) to[c] = ls->col_types[c];
+    for (int k = 0; k < n_keys; k++) {
+        VecType lt = ls->col_types[keys[k].left_col];
+        VecType rt = rs->col_types[keys[k].right_col];
+        if (lt == rt || lt == VEC_STRING || rt == VEC_STRING) continue;
+        VecType common = vec_common_type(lt, rt);
+        if (common != lt) { to[keys[k].left_col] = common; any = 1; }
+    }
+    if (!any) { free(to); return left; }
+
+    ProjEntry *entries = (ProjEntry *)calloc((size_t)n, sizeof(ProjEntry));
+    if (!entries) vectra_error("alloc failed for join key cast");
+    for (int c = 0; c < n; c++) {
+        entries[c].output_name = vec_strdup(ls->col_names[c]);
+        if (to[c] == ls->col_types[c]) continue;
+        VecExpr *ref = vec_expr_alloc(EXPR_COL_REF);
+        ref->col_name = vec_strdup(ls->col_names[c]);
+        ref->result_type = ls->col_types[c];
+        VecExpr *cast = vec_expr_alloc(EXPR_CAST);
+        cast->operand = ref;
+        cast->cast_to = to[c];
+        cast->result_type = to[c];
+        entries[c].expr = cast;
+    }
+    free(to);
+    return (VecNode *)project_node_create(left, n, entries);
+}
+
 JoinNode *join_node_create(VecNode *left, VecNode *right,
                            JoinKind kind, int n_keys, JoinKey *keys,
                            const char *suffix_x, const char *suffix_y,
@@ -1777,6 +1922,7 @@ JoinNode *join_node_create(VecNode *left, VecNode *right,
        overrun them. Reject up front rather than corrupt the stack. */
     if (n_keys > 16)
         vectra_error("join supports at most 16 key columns (got %d)", n_keys);
+    if (kind == JOIN_FULL) left = join_cast_left_keys(left, right, n_keys, keys);
     JoinNode *jn = (JoinNode *)calloc(1, sizeof(JoinNode));
     if (!jn) vectra_error("alloc failed for JoinNode");
     jn->left = left;
@@ -1824,108 +1970,8 @@ JoinNode *join_node_create(VecNode *left, VecNode *right,
         }
     }
 
-    /* Precompute key index arrays */
-    jn->lkey_idx = (int *)malloc((size_t)n_keys * sizeof(int));
-    jn->rkey_idx = (int *)malloc((size_t)n_keys * sizeof(int));
-    for (int k = 0; k < n_keys; k++) {
-        jn->lkey_idx[k] = keys[k].left_col;
-        jn->rkey_idx[k] = keys[k].right_col;
-    }
-
-    /* Precompute non-key column indices */
-    if (kind == JOIN_INNER || kind == JOIN_LEFT || kind == JOIN_FULL) {
-        int *r_is_key = (int *)calloc((size_t)rs->n_cols, sizeof(int));
-        for (int k = 0; k < n_keys; k++)
-            r_is_key[keys[k].right_col] = 1;
-        jn->r_non_key_idx = (int *)malloc((size_t)rs->n_cols * sizeof(int));
-        jn->r_non_key_count = 0;
-        for (int c = 0; c < rs->n_cols; c++)
-            if (!r_is_key[c])
-                jn->r_non_key_idx[jn->r_non_key_count++] = c;
-        free(r_is_key);
-    }
-    /* Build output schema (unchanged from before) */
-    int out_n;
-    if (kind == JOIN_SEMI || kind == JOIN_ANTI) {
-        out_n = ls->n_cols;
-        char **names = (char **)malloc((size_t)out_n * sizeof(char *));
-        VecType *types = (VecType *)malloc((size_t)out_n * sizeof(VecType));
-        for (int i = 0; i < out_n; i++) {
-            names[i] = ls->col_names[i];
-            types[i] = ls->col_types[i];
-        }
-        jn->base.output_schema = vec_schema_create(out_n, names, types);
-        free(names);
-        free(types);
-    } else {
-        int *r_is_key = (int *)calloc((size_t)rs->n_cols, sizeof(int));
-        for (int k = 0; k < n_keys; k++)
-            r_is_key[keys[k].right_col] = 1;
-
-        int r_extra = 0;
-        for (int c = 0; c < rs->n_cols; c++)
-            if (!r_is_key[c]) r_extra++;
-
-        out_n = ls->n_cols + r_extra;
-        char **names = (char **)malloc((size_t)out_n * sizeof(char *));
-        VecType *types = (VecType *)malloc((size_t)out_n * sizeof(VecType));
-
-        for (int i = 0; i < ls->n_cols; i++) {
-            names[i] = ls->col_names[i];
-            types[i] = ls->col_types[i];
-        }
-        int idx = ls->n_cols;
-        for (int c = 0; c < rs->n_cols; c++) {
-            if (r_is_key[c]) continue;
-            int collision = 0;
-            for (int li = 0; li < ls->n_cols; li++) {
-                if (strcmp(ls->col_names[li], rs->col_names[c]) == 0) {
-                    collision = 1;
-                    break;
-                }
-            }
-            if (collision) {
-                size_t len = strlen(rs->col_names[c]) + strlen(suffix_y) + 1;
-                char *suffixed = (char *)malloc(len);
-                snprintf(suffixed, len, "%s%s", rs->col_names[c], suffix_y);
-                names[idx] = suffixed;
-                for (int li = 0; li < ls->n_cols; li++) {
-                    if (strcmp(ls->col_names[li], rs->col_names[c]) == 0) {
-                        size_t llen = strlen(ls->col_names[li]) +
-                                      strlen(suffix_x) + 1;
-                        char *lsuf = (char *)malloc(llen);
-                        snprintf(lsuf, llen, "%s%s", ls->col_names[li],
-                                 suffix_x);
-                        names[li] = lsuf;
-                        break;
-                    }
-                }
-            } else {
-                names[idx] = rs->col_names[c];
-            }
-            types[idx] = rs->col_types[c];
-            idx++;
-        }
-
-        jn->base.output_schema = vec_schema_create(out_n, names, types);
-
-        for (int i = 0; i < ls->n_cols; i++) {
-            if (names[i] != ls->col_names[i]) free(names[i]);
-        }
-        for (int i = ls->n_cols; i < out_n; i++) {
-            int c_idx = 0, j = 0;
-            for (int c = 0; c < rs->n_cols; c++) {
-                if (r_is_key[c]) continue;
-                if (j == i - ls->n_cols) { c_idx = c; break; }
-                j++;
-            }
-            if (names[i] != rs->col_names[c_idx]) free(names[i]);
-        }
-
-        free(names);
-        free(types);
-        free(r_is_key);
-    }
+    join_bind_keys(jn);
+    jn->base.output_schema = join_default_schema(jn);
 
     jn->base.next_batch = join_next_batch;
     jn->base.kind = "JoinNode";
@@ -1934,4 +1980,123 @@ JoinNode *join_node_create(VecNode *left, VecNode *right,
     jn->base.free_node = join_free;
 
     return jn;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Re-binding after the children's schemas change                     */
+/* ------------------------------------------------------------------ */
+
+int join_node_unstarted(const JoinNode *jn) {
+    return jn->state == JSTATE_BUILD;
+}
+
+void join_output_source(const JoinNode *jn, int out_col, int *side, int *col) {
+    int ln = jn->left->output_schema.n_cols;
+    if (out_col < ln) {
+        *side = 0;
+        *col = out_col;
+    } else {
+        *side = 1;
+        *col = jn->r_non_key_idx[out_col - ln];
+    }
+}
+
+struct JoinBinding {
+    int    n_keys;
+    char **lkeys;     /* key column names in the left child */
+    char **rkeys;     /* key column names in the right child */
+    int    n_out;
+    int   *side;      /* per output column: 0 = left, 1 = right */
+    char **src;       /* its name in that child */
+    char **name;      /* its name in the join's output */
+};
+
+JoinBinding *join_binding_capture(const JoinNode *jn) {
+    const VecSchema *ls = &jn->left->output_schema;
+    const VecSchema *rs = &jn->right->output_schema;
+    const VecSchema *os = &jn->base.output_schema;
+    JoinBinding *b = (JoinBinding *)calloc(1, sizeof(JoinBinding));
+    if (!b) vectra_error("alloc failed for join binding");
+    size_t nk = (size_t)(jn->n_keys > 0 ? jn->n_keys : 1);
+    size_t no = (size_t)(os->n_cols > 0 ? os->n_cols : 1);
+    b->n_keys = jn->n_keys;
+    b->lkeys = (char **)calloc(nk, sizeof(char *));
+    b->rkeys = (char **)calloc(nk, sizeof(char *));
+    b->n_out = os->n_cols;
+    b->side = (int *)calloc(no, sizeof(int));
+    b->src  = (char **)calloc(no, sizeof(char *));
+    b->name = (char **)calloc(no, sizeof(char *));
+    if (!b->lkeys || !b->rkeys || !b->side || !b->src || !b->name)
+        vectra_error("alloc failed for join binding");
+    for (int k = 0; k < jn->n_keys; k++) {
+        b->lkeys[k] = vec_strdup(ls->col_names[jn->keys[k].left_col]);
+        b->rkeys[k] = vec_strdup(rs->col_names[jn->keys[k].right_col]);
+    }
+    for (int i = 0; i < os->n_cols; i++) {
+        int col;
+        join_output_source(jn, i, &b->side[i], &col);
+        b->src[i] = vec_strdup((b->side[i] ? rs : ls)->col_names[col]);
+        b->name[i] = vec_strdup(os->col_names[i]);
+    }
+    return b;
+}
+
+static void join_binding_free(JoinBinding *b) {
+    for (int k = 0; k < b->n_keys; k++) {
+        free(b->lkeys[k]);
+        free(b->rkeys[k]);
+    }
+    for (int i = 0; i < b->n_out; i++) {
+        free(b->src[i]);
+        free(b->name[i]);
+    }
+    free(b->lkeys);
+    free(b->rkeys);
+    free(b->side);
+    free(b->src);
+    free(b->name);
+    free(b);
+}
+
+/* Output name recorded for column `src` of child `side`. */
+static const char *join_binding_name(const JoinBinding *b, int side,
+                                     const char *src) {
+    for (int i = 0; i < b->n_out; i++)
+        if (b->side[i] == side && strcmp(b->src[i], src) == 0)
+            return b->name[i];
+    return src;
+}
+
+void join_binding_apply(JoinNode *jn, JoinBinding *b) {
+    const VecSchema *ls = &jn->left->output_schema;
+    const VecSchema *rs = &jn->right->output_schema;
+    for (int k = 0; k < jn->n_keys; k++) {
+        int lc = vec_schema_find_col(ls, b->lkeys[k]);
+        int rc = vec_schema_find_col(rs, b->rkeys[k]);
+        if (lc < 0 || rc < 0) {
+            join_binding_free(b);
+            vectra_error("join key column missing from its input");
+        }
+        jn->keys[k].left_col = lc;
+        jn->keys[k].right_col = rc;
+    }
+    join_bind_keys(jn);
+
+    int n = ls->n_cols + jn->r_non_key_count;
+    char **names = (char **)malloc((size_t)(n > 0 ? n : 1) * sizeof(char *));
+    VecType *types = (VecType *)malloc((size_t)(n > 0 ? n : 1) * sizeof(VecType));
+    if (!names || !types) vectra_error("alloc failed for join schema");
+    for (int i = 0; i < n; i++) {
+        int side, col;
+        join_output_source(jn, i, &side, &col);
+        const VecSchema *cs = side ? rs : ls;
+        names[i] = (char *)join_binding_name(b, side, cs->col_names[col]);
+        types[i] = cs->col_types[col];
+    }
+    VecSchema s = vec_schema_create(n, names, types);
+    vec_schema_free(&jn->base.output_schema);
+    jn->base.output_schema = s;
+    free(names);
+    free(types);
+    join_binding_free(b);
 }

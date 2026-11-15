@@ -1,3 +1,50 @@
+# vectra (development version)
+
+## Optimizer
+
+* Column pruning passes through joins. A join asks each input for its key
+  columns and for the output columns the plan above it reads, so
+  `x |> inner_join(y, by = "k") |> group_by(g) |> summarise(s = sum(w))` reads
+  `k` and `g` from `x` and `k` and `w` from `y`, and the build side holds only
+  those two columns. Before, both inputs were read whole.
+* A `filter()` written after a join prunes row groups in the scans below it.
+  Each input receives the conditions on its own columns, and a condition on a
+  key column goes to both inputs when the key columns have the same type. This
+  covers inner, left, semi and anti joins; nothing is pushed below a full join.
+
+## Performance
+
+* Hash joins probe faster. A probe batch is matched against the hash table in
+  parallel, with the table slots and build keys of 32 rows requested from
+  memory together, and the output is written column by column instead of row
+  by row. On a 10-million-row table joined to a 1-million-row table on an
+  integer key and grouped by year (2 threads, performance cores of an Intel
+  i9-14900K, warm file cache) the query takes 0.42 s where it took 1.25 s; a
+  left join carrying five probe columns, one of them a string, takes 0.59 s
+  where it took 2.02 s. Results and row order are unchanged.
+
+## Fixes
+
+* A join of two stored tables on a single key that is sorted in both files and
+  has different numeric types on the two sides (for example integer in `x`
+  and double in `y`) returned no matches. Such a join took the merge path,
+  which compared the two key columns without bringing them to one type. It
+  now takes the hash path, which coerces the keys. Joins with any verb between
+  the scan and the join, or with keys of one type, were not affected.
+* `full_join()` on a key that is integer on one side and double on the other
+  no longer fails with "builder type mismatch"; the key column of the result
+  has the type the two sides share (double), as in dplyr.
+* An ungrouped `summarise()` (and `count()`, `tally()`) of an input with no
+  rows returns one row, as dplyr does: `n()` is 0, `sum()` 0, `mean()` `NaN`,
+  `min()` `Inf`, `max()` `-Inf`, `median()`, `sd()` and `first()` `NA`. It
+  returned zero rows before. A grouped `summarise()` of no rows still returns
+  zero rows.
+* `bind_rows()` of inputs that each carry a `filter()` on a different column,
+  followed by a `select()` or `summarise()` that drops those columns, no
+  longer fails with "builder type mismatch". After pruning, each input kept
+  the column its own filter reads, and the inputs were then combined by
+  position; they are now combined by column name.
+
 # vectra 0.14.1
 
 * Reading a corrupted `.vtr` record no longer reads past the record header's

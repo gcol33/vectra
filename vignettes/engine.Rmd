@@ -446,8 +446,13 @@ Joins use a **build-right, probe-left** hash join:
    key. Build-side hashing is OpenMP-parallelized above 32,768 rows.
 2. **Probe phase**: Left-side batches stream through one at a time. For each
    left row the engine computes the key hash, looks up the table, and checks key
-   equality, so hash collisions never produce a false match. Probe-side hashing
-   is also parallelized.
+   equality, so hash collisions never produce a false match. A table slot holds
+   the hash and the first build row side by side, and the rows of a batch are
+   looked up in groups of 32: the slots of a whole group are requested from
+   memory before any is read, then the build keys they point to, so the cache
+   misses of a group overlap. Hashing and lookup both run in parallel over the
+   rows of a batch. The output is then written column by column from the list
+   of matched (left row, right row) pairs, in batches of at most 65,536 rows.
 3. **Finalize phase** (full join): unmatched right-side rows are emitted from a
    matched-row bitset.
 
@@ -553,8 +558,16 @@ where the copy is used only to skip row groups. The copy passes through
 `arrange()`, and into every input of `bind_rows()` whose column types match.
 A condition on a column computed or overwritten by a `mutate()` is dropped
 from the copy, which is safe because the filter above still evaluates it. The
-copy never passes a limit, top-n, window, aggregate or join, since removing rows
+copy never passes a limit, top-n, window or aggregate, since removing rows
 before those would change the result.
+
+A filter written after a join reaches the scans on both sides. Each input gets
+the conditions on its own columns, and a condition on a key column goes to both
+inputs when the two key columns have the same type. This holds for inner, left,
+semi and anti joins. Below a left join, the right input is left unpruned when a
+condition is `%in%` with `NA` in its set, because such a condition is true on
+the `NA` an unmatched row carries. Nothing is pushed below a full join, where
+unmatched rows of either side appear in the output.
 
 A `.vtr` scan applies up to three pruning strategies on its first batch:
 
@@ -593,7 +606,9 @@ The optimizer walks the plan top-down and determines which columns each node
 needs from its child: the columns referenced in its own expressions (filter
 predicates, mutate expressions, aggregation inputs, join keys) plus the columns
 its parent needs. A `mutate()` drops the passed-through columns nothing above it
-uses, so pruning continues below it. At scan nodes, unneeded columns are never
+uses, so pruning continues below it. A join asks each input for its key columns
+and for the output columns the plan above reads from that input, so a column of
+the build side that nothing uses is never held in memory. At scan nodes, unneeded columns are never
 read, decompressed or decoded. For a 100-column `.vtr` file where 3 columns are
 needed, this shows in `explain()` as `3/100 cols (pruned)`.
 
@@ -815,6 +830,8 @@ threshold or when the platform does not support OpenMP.
 | Sort (emit gather) | 32,768 rows x columns | `static` | Fixed-width columns of each emitted batch gathered in one parallel loop |
 | Join (build-side hashing) | 32,768 rows | `static` | Parallel hash computation for build-side keys |
 | Join (probe-side hashing) | 32,768 rows | `static` | Parallel hash computation for probe-side keys |
+| Join (probe-side lookup) | 32,768 rows | `static` | Blocks of 4,096 probe rows matched against the hash table |
+| Join (output gather) | 32,768 rows x columns | `static` | Fixed-width columns of each output batch gathered in one parallel loop |
 | Grouped aggregation (key hashing) | 32,768 rows | `static` | Hash and shard assignment per row |
 | Grouped aggregation (shards) | 32,768 rows | `dynamic, 1` | One hash-table shard per thread |
 | Window (data copy) | 32,768 rows | `static` | Parallel copy of partition data |

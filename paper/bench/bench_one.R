@@ -6,8 +6,19 @@
 # by GNU time; temporary disk by a poller on $TMPDIR.
 
 args <- commandArgs(TRUE)
-label <- args[1]; tool <- sub("1g$", "", label); if (label != tool) options(vectra.memory = "1GB")
-workload <- args[2]; param <- args[3]; outdir <- args[4]
+label <- args[1]; workload <- args[2]; param <- args[3]; outdir <- args[4]
+# Tool labels. "vectra" runs with the budget the package would choose on a
+# machine with 8 GB (half of physical memory); "vectra<N>m" and "vectra<N>g"
+# set the budget to N MB or GB; "vectrapq" reads the Parquet files instead
+# of the .vtr files.
+tool <- label; vectra_fmt <- "vtr"
+if (grepl("^vectra", label)) {
+  tool <- "vectra"
+  b <- sub("^vectra", "", label)
+  budget <- if (grepl("^[0-9]+[mg]$", b)) paste0(sub("[mg]$", "", b), if (endsWith(b, "g")) "GB" else "MB") else "4GB"
+  options(vectra.memory = budget)
+  if (b == "pq") vectra_fmt <- "pq"
+}
 threads <- 2L
 Sys.setenv(OMP_NUM_THREADS = threads)
 DATA <- normalizePath("data")
@@ -37,10 +48,11 @@ if (tool == "duckdb") {
   dbExecute(con, sprintf("SET threads = %d", threads))
   dbExecute(con, sprintf("SET temp_directory = '%s'", Sys.getenv("TMPDIR")))
   dbExecute(con, "SET preserve_insertion_order = false")
-  dbExecute(con, "SET extension_directory = '/home/claude/duckdb_ext'")
+  dbExecute(con, sprintf("SET extension_directory = '%s'", file.path(getwd(), "duckdb_ext")))
 }
 pq_list <- function(n) paste0("[", paste0("'", files("pq", n), "'", collapse = ","), "]")
 vtr_src <- function(n) {
+  if (vectra_fmt == "pq") return(tbl_parquet(files("pq", n)))
   f <- files("vtr", n)
   if (length(f) == 1) tbl(f) else do.call(bind_rows, lapply(f, tbl))
 }
@@ -50,6 +62,33 @@ dt_src <- function(n, cols) rbindlist(lapply(files("fst", n), read_fst,
 if (workload == "noop") { check <- 0 }
 io0 <- io(); t0 <- proc.time()[["elapsed"]]
 res <- NULL; check <- NA_real_; extra <- list()
+
+# ---------------------------------------------------------------- Q0 stream
+# filter -> mutate -> select, about half of the rows kept, result written to a
+# file; N rows varies. No operator holds state between batches.
+if (workload == "stream") {
+  N <- param
+  if (tool == "vectra") {
+    vtr_src(N) |> filter(v1 > 0) |> mutate(z = v1 * v2) |> select(id, sp, year, z) |>
+      write_vtr(out_file("vtr"))
+    res <- tbl(out_file("vtr")) |> summarise(n = n(), s = sum(z)) |> collect()
+  } else if (tool == "arrow") {
+    open_dataset(files("pq", N)) |> filter(v1 > 0) |> mutate(z = v1 * v2) |>
+      select(id, sp, year, z) |> write_dataset(file.path(outdir, "out_pq"))
+    res <- open_dataset(file.path(outdir, "out_pq")) |> summarise(n = n(), s = sum(z)) |> collect()
+  } else if (tool == "duckdb") {
+    dbExecute(con, sprintf(
+      "COPY (SELECT id, sp, year, v1 * v2 AS z FROM read_parquet(%s) WHERE v1 > 0)
+       TO '%s' (FORMAT parquet)", pq_list(N), out_file("parquet")))
+    res <- dbGetQuery(con, sprintf("SELECT count(*) n, sum(z) s FROM '%s'", out_file("parquet")))
+  } else if (tool == "datatable") {
+    d <- dt_src(N, c("id", "sp", "year", "v1", "v2"))
+    r <- d[v1 > 0, .(id, sp, year, z = v1 * v2)]
+    write_fst(r, out_file("fst"))
+    res <- data.frame(n = nrow(r), s = sum(r$z))
+  }
+  check <- res$n + round(res$s, 0)
+}
 
 # ---------------------------------------------------------------- Q1 scan
 # filter -> mutate -> group by year (75 groups) -> summarise, N rows varies
@@ -191,7 +230,7 @@ if (workload == "abl") {
     # hash index: point lookup with and without a .vtri sidecar
     idx_none    = tbl(f)  |> filter(k7 == 4242424) |> collect(),
     idx_vtri    = tbl(fi) |> filter(k7 == 4242424) |> collect(),
-    # pushdown through a mutate (the optimiser currently stops at it)
+    # the same filter written before and after a mutate()
     mut_before  = tbl(f) |> mutate(z = v1 * 2) |> filter(id <= 5e5) |> summarise(n = n()) |> collect(),
     mut_after   = tbl(f) |> filter(id <= 5e5) |> mutate(z = v1 * 2) |> summarise(n = n()) |> collect())
   check <- sum(sapply(r, function(v) if (is.numeric(v)) sum(v) else 0))
@@ -231,7 +270,7 @@ if (workload %in% c("model_rebuild", "model_offload", "model_glm")) {
 if (workload == "pip") {
   N <- as.numeric(param)
   suppressPackageStartupMessages(library(sf)); sf_use_s2(FALSE)
-  eu <- readRDS("/home/claude/geo/eu_bbox.rds")[, "adm0"]
+  eu <- readRDS(file.path("geo", "eu_bbox.rds"))[, "adm0"]
   pts_src <- function() {
     s <- vtr_src(max(N, 1e7))
     if (N < 1e7) s <- s |> filter(id <= N)

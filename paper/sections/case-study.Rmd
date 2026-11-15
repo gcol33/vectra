@@ -1,101 +1,112 @@
-# Case study: range size and climatic niche breadth of European plants {#sec:case}
+# Case study: from a GBIF snapshot to models of range size {#sec:case}
+
+```{r case-setup, include = FALSE}
+stg <- function(name, stat) CS$stages[[stat]][CS$stages$stage == name]
+fitv <- function(region, term, what = "estimate") CS$fits[[what]][CS$fits$region == region & CS$fits$term == term]
+regs <- setdiff(unique(CS$fits$region), "Europe")
+```
+
+The benchmarks above isolate one operation each. This section follows a
+complete analysis, from the files a data provider distributes to fitted
+models, under the same limit of 8 GB of memory.
 
 ## Question and data
 
-Species with broad environmental tolerances are expected to occupy larger
-geographical ranges. This is the niche-breadth hypothesis for range size
-[@brown1984abundance], and a meta-analysis found the relationship across
-most taxa and regions tested [@slatyer2013niche]. Testing it on
-occurrence data requires, for every species, its range size and the breadth
-of climate it occupies. Both are computed from all of the species' records,
-which for European vascular plants means several hundred million rows. Both
-also increase with the number of records, because a species recorded more
-often is found in more cells and in more extreme climates. Sampling effort
-is well known to be uneven across GBIF data [@beck2014bias; @meyer2015gbif],
-so it has to enter the model.
+Species that tolerate a wide range of environmental conditions are expected to
+occupy larger geographical ranges [@brown1984abundance], and a meta-analysis
+found this relationship in most taxa and regions tested [@slatyer2013niche].
+We examine it for the vascular plants of Europe. The analysis needs, for
+every species, the size of its range and the breadth of climate within it.
+Both are computed from all occurrence records of the species, and both rise
+with the number of records, because a species that is recorded more often is
+found in more places and in more extreme climates. Recording effort differs
+strongly between regions and species in GBIF data [@beck2014bias;
+@meyer2015gbif], so the number of records enters the model.
 
-The records come from the GBIF occurrence snapshot of 1 September 2026
-[@gbif2026snapshot], which GBIF distributes as Parquet files on public cloud
-storage. We selected the records of Tracheophyta whose country code is
-European, `r fmt(CS$n_records / 1e6, 1)` million rows, and kept
-`r CS$n_cols` columns: species key and name, coordinates, coordinate
-uncertainty, year, basis of record, occurrence status, taxon rank, country,
-and dataset key. Climate comes from WorldClim 2.1 [@fick2017worldclim] at 10
-arc-minutes: annual mean temperature (BIO1) and annual precipitation
-(BIO12). Country and region come from the Natural Earth 1:10m country
-polygons [@naturalearth], grouped into the four European subregions of the
-United Nations geoscheme that Natural Earth records.
+The records come from the GBIF occurrence snapshot of 1 October 2026
+[@gbif2026snapshot], which GBIF publishes as
+`r fmt(CS$snapshot_parts, 0)` Parquet files with 50 columns, 288 GB in
+total. Climate comes from WorldClim 2.1 [@fick2017worldclim] at a resolution
+of 10 arc-minutes: annual mean temperature and annual precipitation, as two
+GeoTIFF files. Countries and the four European subregions they belong to come
+from the Natural Earth 1:10m country polygons [@naturalearth].
 
 ## Workflow
 
-The analysis has six stages, each a separate R script run in a fresh
-process (Table \@ref(tab:stages-tab)).
+The analysis has six stages. Each is an R script of 5 to 40 lines that runs
+in a fresh process (Table \@ref(tab:stages-tab)).
 
-0. **Acquisition** (outside vectra). A DuckDB query over the snapshot's
-   Parquet parts selected the rows and columns above and wrote them to
-   `r CS$n_raw_files` local Parquet files. In practice this step is a GBIF
-   download request, for example through \CRANpkg{rgbif}
-   [@chamberlain2025rgbif].
-1. **Ingest.** vectra does not read Parquet, so each file was read with
-   arrow and appended to a single `.vtr` store with `append_vtr()`.
-2. **Clean.** Records were kept if present, identified to species, collected
-   in or after 1950, with a coordinate uncertainty of at most 10 km or none
-   given, of an observation or specimen basis, and inside the climate grid.
-   Each record was assigned the key of the 10-arc-minute cell containing it,
-   computed from its coordinates in `mutate()`. The result streams to disk.
-3. **Cells.** The two climate layers were read with `tbl_tiff()` as tables of
-   pixels, given the same cell key, and joined. The cell centres were tagged
-   with country and region by `spatial_join()` against the country polygons,
-   dropping cells outside Europe. Each cell's area was computed from its
-   latitude.
-4. **Occupancy.** The cleaned records were reduced to one row per species and
-   cell (the number of records, the number of datasets, and the first and
-   last year), then joined to the cell table.
-5. **Models.** The occupancy table was partitioned on disk by region with
-   `offload(by = "region")`. `group_modify()` then read each region's shard
-   into R, reduced it to one row per species, and fitted a linear model. A
-   Europe-wide species table was computed in the engine with a grouped
-   `summarise()` and modelled the same way.
+0. **Count.** `tbl_parquet()` opens the snapshot as one table, and a
+   `summarise(n = n())` counts its `r fmt(CS$snapshot_rows / 1e9, 2)` billion
+   records.
+1. **Select.** A filter keeps the records of vascular plants (phylum
+   Tracheophyta) from 53 European countries and territories, and a `select()`
+   keeps 12 columns: species key and name, family, coordinates, coordinate
+   uncertainty, year, basis of record, occurrence status, taxon rank, country
+   and dataset key. `write_vtr()` writes the resulting
+   `r fmt(CS$n_records / 1e6, 0)` million records to one `.vtr` file. Only
+   the 13 columns the query touches are read from the Parquet files.
+2. **Clean.** Records are kept if the species was present, the record is
+   identified to species, it was collected in or after 1950, its coordinate
+   uncertainty is at most 10 km or not given, it is an observation or a
+   specimen, and it lies between 25° W and 45° E and between 34° N and
+   72° N. A `mutate()` computes the number of the
+   10-arc-minute grid cell that contains each record.
+   `r fmt(CS$n_clean / 1e6, 0)` million records remain.
+3. **Cells.** `tbl_tiff()` reads the two climate rasters as tables with one
+   row per pixel. They are joined on the cell number, and `spatial_join()`
+   assigns each cell centre to a country and subregion. A `mutate()` adds the
+   area of each cell from its latitude. The table has
+   `r fmt(CS$n_cells, 0)` land cells.
+4. **Occupancy.** A grouped `summarise()` reduces the cleaned records to one
+   row per species and cell, with the number of records, and a join attaches
+   the cell's climate, area and subregion. The occupancy table has
+   `r fmt(CS$n_occ / 1e6, 1)` million rows.
+5. **Models.** `offload(by = "region")` splits the occupancy table on disk
+   into the four subregions. `group_modify()` reads one subregion at a time
+   into R, where an R function reduces it to one row per species and fits a
+   linear model. The largest subregion has
+   `r fmt(max(CS$shard_rows$rows) / 1e6, 1)` million rows.
 
-For each species we computed range size as the summed area of occupied cells
-(km²). Niche breadth for temperature and for log precipitation is the
-standard deviation of the occupied cells' values. Within regions it was
-rarefied to 10 cells (the mean over 20 random draws of 10 occupied cells),
-so that breadth is measured at the same sample size for every species. The
-Europe-wide table uses the unrarefied standard deviation, which the engine
-computes in a grouped `summarise()`. We then fitted
+For each species and subregion, range size is the summed area of the cells in
+which the species was recorded. Niche breadth, for temperature and for the
+logarithm of precipitation, is the standard deviation of the climate of those
+cells. A standard deviation computed from more cells tends to be larger, so
+we computed it from random samples of 10 occupied cells and averaged 20 such
+samples. This rarefaction is the step that needs all cells of a species
+together in R, and it is the reason the last stage works on partitions. The
+model is
 
 $$\log(\text{range}) = \beta_0 + \beta_T \log(\text{breadth}_T) +
-\beta_P \log(\text{breadth}_P) + \beta_n \log(n_\text{records}) + \varepsilon$$
+\beta_P \log(\text{breadth}_P) + \beta_n \log(n_\text{records}) + \varepsilon,$$
 
-to species with at least 50 records in at least 10 cells. The coefficients
-$\beta_T$ and $\beta_P$ are elasticities: the proportional change in range
-size for a proportional change in niche breadth, at a given number of
-records.
+fitted to the species with at least 50 records in at least 10 cells of the
+subregion. The coefficients $\beta_T$ and $\beta_P$ give the proportional
+change in range size for a proportional change in niche breadth, for a given
+number of records.
 
 ```{r stages-tab}
+lab <- c("00_count" = "0 Count the snapshot", "01_select" = "1 Select records and columns",
+         "02_clean" = "2 Clean, assign grid cells", "03_cells" = "3 Build the cell table",
+         "04_occupancy" = "4 Species by cell, join climate", "05_models" = "5 Partition, fit per subregion")
 st <- CS$stages
-if (!is.null(st)) {
-  knitr::kable(st, caption = "Resource use of the case-study stages. Each stage ran in a fresh R process on the 2-vCPU, 8-GB machine; peak memory is the maximum resident set size of the process; disk is the size of the stage's output.",
-               booktabs = TRUE, digits = 1)
-}
+num <- function(x, d) ifelse(is.na(x), "", formatC(x, format = "f", digits = d))
+tab <- data.frame(Stage = lab[st$stage],
+                  `Time (min)` = num(st$time_s / 60, 1),
+                  `Peak memory (GB)` = num(st$rss_gb, 2),
+                  `Temporary files (GB)` = num(st$tmp_gb, 1),
+                  `Output file (GB)` = num(st$out_gb, 2), check.names = FALSE)
+ktab(tab, "Resource use of the case-study stages. Each stage ran in a fresh R process limited to 8 GB of memory and two processors, with a vectra memory budget of 4 GB. Peak memory is the maximum resident set size of the process.")
 ```
 
 ## Computational cost
 
-\textbf{TODO (pending run).} Stage 0 finished for 44 of the 122 source
-groups before the session stopped. Stages 1 to 5 have been tested
-end-to-end on a 0.87-million-record sample but not yet run on the full
-extract. Fill Table \@ref(tab:stages-tab) from `casestudy/stages.jsonl` and
-report the total time, peak memory per stage, and disk use.
+CASE_COST_PLACEHOLDER
 
 ## Result
 
-\textbf{TODO (pending run).} Report $\beta_T$ and $\beta_P$ by region with
-95% intervals (the figure below), the number of species per region, and the
-comparison with the unrarefied Europe-wide model. Relate the sign and size
-of the elasticities to @slatyer2013niche.
+CASE_RESULT_PLACEHOLDER
 
-```{r fits-fig, fig.cap = CS$fig_caption, fig.width = 7, fig.height = 3.2, eval = !is.null(CS$fits)}
-source("scripts/fig_case.R")
+```{r fits-fig, fig.cap = "Estimated change in log range size per unit change in log niche breadth, for a given number of records, in four European subregions. Points are coefficients of the linear model in the text and bars are 95% confidence intervals. Niche breadth is the standard deviation of annual mean temperature or of log annual precipitation over 10 randomly drawn occupied cells.", fig.alt = "Two panels, temperature breadth and precipitation breadth. Each shows one coefficient with a confidence interval for Eastern, Northern, Southern and Western Europe.", out.width = "100%"}
+knitr::include_graphics("figures/case.pdf")
 ```

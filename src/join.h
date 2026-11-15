@@ -34,12 +34,17 @@ typedef enum {
 
 /*
  * JoinHT: open-addressing hash table mapping composite keys to linked
- * lists of build-side row indices.
+ * lists of build-side row indices. A slot holds the hash and the chain head
+ * side by side, so finding the chain for a probe row reads one cache line.
  */
 typedef struct {
+    uint64_t hash;        /* hash shared by every row of the chain */
+    int64_t  head;        /* first build row of the chain, or -1 (empty) */
+} JoinSlot;
+
+typedef struct {
     int64_t   n_slots;
-    int64_t  *head;       /* head[slot] = first build row, or -1 */
-    uint64_t *slot_hash;  /* hash per slot */
+    JoinSlot *slots;
     int64_t  *build_next; /* build_next[row] = next row in chain, or -1 */
     int64_t   n_build;    /* total build rows */
 } JoinHT;
@@ -94,14 +99,6 @@ typedef struct {
     uint8_t   *bnl_bmatched;  /* bitset over build rows (full only) */
     VecBatch  *bnl_rpending;  /* build batch read past a full block, owned;
                                  it opens the next block */
-    /* Resumable cursor over one BNL probe batch (bounds the many-to-many emit
-       against a build block, the same way the resident probe path does). */
-    VecBatch  *bnl_pb;           /* active probe batch (owned); NULL = none */
-    VecArray  *bnl_pcols;        /* coerced probe key columns */
-    VecArray  *bnl_pcoerced[16]; /* owned coerced key arrays, freed at drain */
-    VecArray  *bnl_phcols;       /* hash_cols out-param from coerce */
-    int64_t    bnl_probe_li;     /* next logical probe row in the batch */
-    int64_t    bnl_chain_br;     /* resume build row mid-chain, or -1 */
 
     /* State machine */
     JoinState state;
@@ -133,16 +130,21 @@ typedef struct {
 
     /* Resumable hash-probe cursor: bounds the many-to-many output so one hot
        key in a probe batch cannot materialize batch_size * chain_len rows at
-       once. State persists across next_batch calls for one probe batch. */
+       once. State persists across next_batch calls for one probe batch. The
+       resident probe and the block-nested-loop probe (against the current
+       build block) both run on it. */
     VecBatch  *probe_cur;            /* active probe batch (owned); NULL = none */
     VecArray  *probe_cols;           /* coerced probe key columns (from coerce) */
     VecArray  *probe_coerced[16];    /* owned coerced key arrays, freed at drain */
     VecArray  *probe_hash_cols;      /* hash_cols out-param from coerce */
-    uint64_t  *probe_hash;           /* per-logical-row key hashes */
-    uint8_t   *probe_matched;        /* left/full: matched-probe bitset (else NULL) */
+    int64_t   *probe_first;          /* per logical row: first matching build
+                                        row, or -1 */
+    int64_t   *probe_next;           /* per logical row: second matching build
+                                        row, or -1 (NULL for semi/anti) */
     int64_t    probe_li;             /* next logical row (match phase) */
     int64_t    probe_chain_br;       /* resume build row mid-chain, or -1 */
-    int        probe_phase;          /* 0 = matching, 1 = emit-unmatched (left/full) */
+    int        probe_phase;          /* 0 = matching, 1 = emit-unmatched
+                                        (left/full), 2 = batch finished */
     int64_t    probe_unmatched_li;   /* cursor for the emit-unmatched phase */
 } JoinNode;
 
@@ -150,5 +152,21 @@ JoinNode *join_node_create(VecNode *left, VecNode *right,
                            JoinKind kind, int n_keys, JoinKey *keys,
                            const char *suffix_x, const char *suffix_y,
                            int64_t mem_budget, const char *temp_dir);
+
+/* 1 until the join has pulled its first batch. */
+int join_node_unstarted(const JoinNode *jn);
+
+/* The child column output column `out_col` carries: *side is 0 for the left
+   child and 1 for the right, *col the column's index in that child's schema. */
+void join_output_source(const JoinNode *jn, int out_col, int *side, int *col);
+
+/* What the join reads from its children and how it names its output, recorded
+   by column name. Captured before the children's schemas are narrowed and
+   applied afterwards: the key indices, the emitted right columns and the output
+   schema are derived again from the children as they then are, and every
+   surviving output column keeps its name. Applying frees the binding. */
+typedef struct JoinBinding JoinBinding;
+JoinBinding *join_binding_capture(const JoinNode *jn);
+void join_binding_apply(JoinNode *jn, JoinBinding *b);
 
 #endif /* VECTRA_JOIN_H */

@@ -3,6 +3,9 @@
 
 #include "types.h"
 
+/* Heap copy of a string (NULL stays NULL); raises on allocation failure. */
+char *vec_strdup(const char *s);
+
 /* Create a schema (deep copies names) */
 VecSchema vec_schema_create(int n_cols, char **col_names, VecType *col_types);
 

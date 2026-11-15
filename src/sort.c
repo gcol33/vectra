@@ -320,74 +320,6 @@ static void merge_sort_impl(int64_t *a, int64_t *b, int64_t n,
 }
 
 /* ------------------------------------------------------------------ */
-/*  Gather: reorder arrays by sorted indices                          */
-/* ------------------------------------------------------------------ */
-
-/* Rows per parallel gather task. A multiple of 8, so tasks write disjoint
-   validity bytes. */
-#define GATHER_BLOCK 8192
-
-/* dst[i] = src[perm[i]] for i in [lo, hi), values and validity, for a
-   fixed-width column. lo must be a multiple of 8. */
-static void gather_fixed_range(VecArray *dst, const VecArray *src,
-                               const int64_t *perm, int64_t lo, int64_t hi) {
-    for (int64_t i = lo; i < hi; i++) {
-        if (vec_array_is_valid(src, perm[i])) vec_array_set_valid(dst, i);
-        else                                  vec_array_set_null(dst, i);
-    }
-#define GATHER_VALUES(field)                                                \
-    for (int64_t i = lo; i < hi; i++) {                                     \
-        if (i + VEC_PREFETCH_AHEAD < hi)                                    \
-            VEC_PREFETCH_READ(&src->buf.field[perm[i + VEC_PREFETCH_AHEAD]]); \
-        dst->buf.field[i] = src->buf.field[perm[i]];                        \
-    }
-    switch (src->type) {
-    case VEC_INT64:  GATHER_VALUES(i64); break;
-    case VEC_DOUBLE: GATHER_VALUES(dbl); break;
-    case VEC_INT32:  GATHER_VALUES(i32); break;
-    case VEC_INT16:  GATHER_VALUES(i16); break;
-    case VEC_INT8:   GATHER_VALUES(i8);  break;
-    case VEC_BOOL:   GATHER_VALUES(bln); break;
-    case VEC_STRING: break;
-    }
-#undef GATHER_VALUES
-}
-
-/* String column gathered in permutation order: sized in one pass, filled in
-   a second. */
-static VecArray gather_string(const VecArray *src, const int64_t *indices,
-                              int64_t n) {
-    VecArray dst = vec_array_alloc(VEC_STRING, n);
-    int64_t total = 0;
-    for (int64_t i = 0; i < n; i++) {
-        int64_t si = indices[i];
-        if (vec_array_is_valid(src, si))
-            total += src->buf.str.offsets[si + 1] - src->buf.str.offsets[si];
-    }
-    free(dst.buf.str.data);
-    dst.buf.str.data = (char *)malloc((size_t)(total > 0 ? total : 1));
-    if (!dst.buf.str.data) vectra_error("alloc failed for sorted strings");
-    dst.buf.str.data_len = total;
-
-    int64_t off = 0;
-    for (int64_t i = 0; i < n; i++) {
-        dst.buf.str.offsets[i] = off;
-        int64_t si = indices[i];
-        if (vec_array_is_valid(src, si)) {
-            vec_array_set_valid(&dst, i);
-            int64_t s = src->buf.str.offsets[si];
-            int64_t slen = src->buf.str.offsets[si + 1] - s;
-            memcpy(dst.buf.str.data + off, src->buf.str.data + s, (size_t)slen);
-            off += slen;
-        } else {
-            vec_array_set_null(&dst, i);
-        }
-    }
-    dst.buf.str.offsets[n] = off;
-    return dst;
-}
-
-/* ------------------------------------------------------------------ */
 /*  Shared sort + gather for the in-memory and spill paths            */
 /* ------------------------------------------------------------------ */
 
@@ -424,7 +356,7 @@ static int64_t *sort_permutation(VecArray *columns, int64_t n,
 
 /* Batch of `count` rows gathered from columns in permutation order. The
    fixed-width columns are gathered in one parallel region over
-   (column, GATHER_BLOCK rows) tasks, so a batch costs one fork/join rather
+   (column, VEC_GATHER_BLOCK rows) tasks, so a batch costs one fork/join rather
    than one per column; string columns are gathered serially. */
 static VecBatch *gather_batch(const VecArray *columns, const VecSchema *schema,
                               const int64_t *perm, int64_t count) {
@@ -432,13 +364,13 @@ static VecBatch *gather_batch(const VecArray *columns, const VecSchema *schema,
     VecBatch *batch = vec_batch_alloc(n_cols, count);
     for (int c = 0; c < n_cols; c++) {
         batch->columns[c] = columns[c].type == VEC_STRING
-            ? gather_string(&columns[c], perm, count)
+            ? vec_array_gather_strings(&columns[c], perm, count)
             : vec_array_alloc(columns[c].type, count);
         batch->col_names[c] = (char *)malloc(strlen(schema->col_names[c]) + 1);
         strcpy(batch->col_names[c], schema->col_names[c]);
     }
 
-    int64_t n_blocks = (count + GATHER_BLOCK - 1) / GATHER_BLOCK;
+    int64_t n_blocks = (count + VEC_GATHER_BLOCK - 1) / VEC_GATHER_BLOCK;
     int64_t n_tasks = n_blocks * n_cols;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if(count * n_cols > VEC_OMP_THRESHOLD)
@@ -446,9 +378,9 @@ static VecBatch *gather_batch(const VecArray *columns, const VecSchema *schema,
     for (int64_t t = 0; t < n_tasks; t++) {
         int c = (int)(t / n_blocks);
         if (columns[c].type == VEC_STRING) continue;
-        int64_t lo = (t % n_blocks) * GATHER_BLOCK;
-        int64_t hi = lo + GATHER_BLOCK < count ? lo + GATHER_BLOCK : count;
-        gather_fixed_range(&batch->columns[c], &columns[c], perm, lo, hi);
+        int64_t lo = (t % n_blocks) * VEC_GATHER_BLOCK;
+        int64_t hi = lo + VEC_GATHER_BLOCK < count ? lo + VEC_GATHER_BLOCK : count;
+        vec_array_gather_range(&batch->columns[c], &columns[c], perm, lo, hi);
     }
     return batch;
 }

@@ -3,6 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+char *vec_strdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *d = (char *)malloc(n);
+    if (!d) vectra_error("failed to allocate string copy");
+    memcpy(d, s, n);
+    return d;
+}
+
 VecSchema vec_schema_create(int n_cols, char **col_names, VecType *col_types) {
     VecSchema s;
     s.n_cols = n_cols;
