@@ -93,3 +93,26 @@ test_that("calendar window units are rejected", {
     tbl(f) |> mutate(r = roll_mean(x, t, "1 month")) |> collect(),
     "fixed unit")
 })
+
+test_that("rows that share a time see each other in their rolling window", {
+  df <- data.frame(
+    g = c("a", "a", "a", "a", "b", "b"),
+    t = as.Date("2020-01-01") + c(0, 0, 1, 1, 0, 0),
+    v = c(1, 2, 4, 8, 16, NA)
+  )
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  r <- tbl(f) |>
+    group_by(g) |>
+    mutate(s = roll_sum(v, t, "2 days"), n = roll_n(t, "2 days"),
+           m = roll_mean(v, t, "2 days"), lo = roll_min(v, t, "2 days"),
+           hi = roll_max(v, t, "2 days")) |>
+    collect()
+  r <- r[order(r$g, r$t, r$v), ]
+  expect_equal(r$s,  c(3, 3, 15, 15, 16, 16))
+  expect_equal(r$n,  c(2, 2, 4, 4, 2, 2))
+  expect_equal(r$m,  c(1.5, 1.5, 3.75, 3.75, 16, 16))
+  expect_equal(r$lo, c(1, 1, 1, 1, 16, 16))
+  expect_equal(r$hi, c(2, 2, 8, 8, 16, 16))
+})

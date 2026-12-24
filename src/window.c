@@ -643,33 +643,39 @@ static void win_roll_segment(WinKind kind, const VecArray *val,
     int64_t *dq = is_minmax ? (int64_t *)malloc((size_t)glen * sizeof(int64_t)) : NULL;
     int64_t dq_head = 0, dq_tail = 0;
 
+    /* Rows that share an order value form one peer group: each of them falls
+       in the window of every other, so the group enters the window whole and
+       all its rows get the same result. */
     int64_t left = 0;
-    for (int64_t j = 0; j < glen; j++) {
-        int64_t rj = idx[j];
-        int val_ok = (counts_only || (val && vec_array_is_valid(val, rj)));
+    int64_t j = 0;
+    while (j < glen) {
+        double oj = win_order_seconds(ord, idx[j]);
+        int64_t pend = j + 1;
+        while (pend < glen && win_order_seconds(ord, idx[pend]) == oj) pend++;
 
-        /* include position j */
-        if (is_minmax) {
-            if (val_ok) {
-                double vj = win_get_double(val, rj);
+        /* include positions j .. pend - 1 */
+        for (int64_t p = j; p < pend; p++) {
+            int64_t rp = idx[p];
+            int val_ok = (counts_only || (val && vec_array_is_valid(val, rp)));
+            if (!val_ok) continue;
+            if (is_minmax) {
+                double vp = win_get_double(val, rp);
                 while (dq_tail > dq_head) {
                     double vb = win_get_double(val, idx[dq[dq_tail - 1]]);
-                    int worse = (kind == WIN_ROLL_MIN) ? (vb >= vj) : (vb <= vj);
+                    int worse = (kind == WIN_ROLL_MIN) ? (vb >= vp) : (vb <= vp);
                     if (worse) dq_tail--; else break;
                 }
-                dq[dq_tail++] = j;
-            }
-        } else {
-            if (val_ok) {
-                if (!counts_only) sum += win_get_double(val, rj);
+                dq[dq_tail++] = p;
+            } else {
+                if (!counts_only) sum += win_get_double(val, rp);
                 cnt++;
             }
         }
 
-        /* advance left edge: trailing window is (order(rj) - window, order(rj)],
-           so drop rows at or before the lower bound (open on the left). */
-        double thr = win_order_seconds(ord, rj) - window;
-        while (left <= j && win_order_seconds(ord, idx[left]) <= thr) {
+        /* advance left edge: trailing window is (order - window, order], so
+           drop rows at or before the lower bound (open on the left). */
+        double thr = oj - window;
+        while (left < pend && win_order_seconds(ord, idx[left]) <= thr) {
             int64_t rl = idx[left];
             if (!is_minmax) {
                 int lok = (counts_only || (val && vec_array_is_valid(val, rl)));
@@ -684,24 +690,28 @@ static void win_roll_segment(WinKind kind, const VecArray *val,
             while (dq_tail > dq_head && dq[dq_head] < left) dq_head++;
 
         /* emit */
-        switch (kind) {
-        case WIN_ROLL_SUM:
-            out->buf.dbl[rj] = sum; vec_array_set_valid(out, rj); break;
-        case WIN_ROLL_N:
-            out->buf.dbl[rj] = (double)cnt; vec_array_set_valid(out, rj); break;
-        case WIN_ROLL_MEAN:
-            if (cnt > 0) { out->buf.dbl[rj] = sum / (double)cnt; vec_array_set_valid(out, rj); }
-            else vec_array_set_null(out, rj);
-            break;
-        case WIN_ROLL_MIN:
-        case WIN_ROLL_MAX:
-            if (dq_tail > dq_head) {
-                out->buf.dbl[rj] = win_get_double(val, idx[dq[dq_head]]);
-                vec_array_set_valid(out, rj);
-            } else vec_array_set_null(out, rj);
-            break;
-        default: break;
+        for (int64_t p = j; p < pend; p++) {
+            int64_t rp = idx[p];
+            switch (kind) {
+            case WIN_ROLL_SUM:
+                out->buf.dbl[rp] = sum; vec_array_set_valid(out, rp); break;
+            case WIN_ROLL_N:
+                out->buf.dbl[rp] = (double)cnt; vec_array_set_valid(out, rp); break;
+            case WIN_ROLL_MEAN:
+                if (cnt > 0) { out->buf.dbl[rp] = sum / (double)cnt; vec_array_set_valid(out, rp); }
+                else vec_array_set_null(out, rp);
+                break;
+            case WIN_ROLL_MIN:
+            case WIN_ROLL_MAX:
+                if (dq_tail > dq_head) {
+                    out->buf.dbl[rp] = win_get_double(val, idx[dq[dq_head]]);
+                    vec_array_set_valid(out, rp);
+                } else vec_array_set_null(out, rp);
+                break;
+            default: break;
+            }
         }
+        j = pend;
     }
 
     free(dq);
