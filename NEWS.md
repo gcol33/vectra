@@ -141,6 +141,13 @@
   `min_rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`), and in the
   group order of `summarise()`, `count()` and `distinct()`. It was ordered
   alphabetically by its labels.
+* `write_csv()` writes `Date` columns as ISO 8601 dates and `POSIXct` columns as
+  ISO 8601 date-times in UTC; they were written as day and second counts.
+  `tbl_csv()` reads them with `col_types = c(d = "Date", t = "POSIXct")`.
+* A CSV file tells the empty string and the text `NA` from a missing value:
+  `write_csv()` puts both in quotes, and `tbl_csv()` reads a quoted `""` or
+  `"NA"` in a character column as a string. An empty field and a bare `NA` stay
+  missing.
 
 # vectra 0.14.1
 

@@ -109,14 +109,19 @@ static VecNode *tiff_scan_adapter(const char *path, int64_t bs) {
     return (VecNode *)tiff_scan_node_create(path, bs);
 }
 
-/* Map a col_types string ("character"/"double"/"integer"/"logical") to VecType. */
-static int csv_type_code(const char *s) {
+/* Map a col_types string to a VecType. *cls receives the column annotation of
+   the types that carry an R class, NULL for the others. */
+static int csv_type_code(const char *s, const char **cls) {
+    *cls = NULL;
+    if (strcmp(s, "Date") == 0)    { *cls = "Date";        return VEC_DOUBLE; }
+    if (strcmp(s, "POSIXct") == 0) { *cls = "POSIXct|UTC"; return VEC_DOUBLE; }
     if (strcmp(s, "character") == 0 || strcmp(s, "string") == 0) return VEC_STRING;
     if (strcmp(s, "double") == 0 || strcmp(s, "numeric") == 0)   return VEC_DOUBLE;
     if (strcmp(s, "integer") == 0 || strcmp(s, "int64") == 0 ||
         strcmp(s, "int") == 0)                                    return VEC_INT64;
     if (strcmp(s, "logical") == 0 || strcmp(s, "bool") == 0)     return VEC_BOOL;
-    vectra_error("col_types: unknown type '%s' (use character/double/integer/logical)", s);
+    vectra_error("col_types: unknown type '%s' (use character/double/integer/logical/"
+                 "Date/POSIXct)", s);
     return VEC_STRING; /* unreachable */
 }
 
@@ -131,18 +136,21 @@ SEXP C_csv_scan_node(SEXP path_sexp, SEXP batch_size_sexp, SEXP delim_sexp,
 
     int n_ov = (ct_names_sexp == R_NilValue) ? 0 : (int)Rf_length(ct_names_sexp);
     const char **ov_names = NULL;
+    const char **ov_classes = NULL;
     int *ov_types = NULL;
     if (n_ov > 0) {
         ov_names = (const char **)R_alloc((size_t)n_ov, sizeof(char *));
+        ov_classes = (const char **)R_alloc((size_t)n_ov, sizeof(char *));
         ov_types = (int *)R_alloc((size_t)n_ov, sizeof(int));
         for (int j = 0; j < n_ov; j++) {
             ov_names[j] = CHAR(STRING_ELT(ct_names_sexp, j));
-            ov_types[j] = csv_type_code(CHAR(STRING_ELT(ct_types_sexp, j)));
+            ov_types[j] = csv_type_code(CHAR(STRING_ELT(ct_types_sexp, j)),
+                                        &ov_classes[j]);
         }
     }
 
     CsvScanNode *sn = csv_scan_node_create(fpath, batch_size, delim, guess_max,
-                                           ov_names, ov_types, n_ov);
+                                           ov_names, ov_types, ov_classes, n_ov);
     return wrap_node((VecNode *)sn);
 }
 

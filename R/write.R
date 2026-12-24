@@ -37,6 +37,14 @@ check_scalar_string <- function(x, name = deparse(substitute(x))) {
 #' materializing the full result in memory. For `data.frame` inputs, the data
 #' is written directly.
 #'
+#' `Date` columns are written as ISO 8601 dates (`2024-03-01`) and `POSIXct`
+#' columns as ISO 8601 date-times in UTC (`2024-03-01T12:30:00Z`, with up to six
+#' decimals of a second when there are any). Read them back with
+#' `tbl_csv(path, col_types = c(day = "Date", time = "POSIXct"))`.
+#'
+#' A missing value is written as `NA`. An empty string is written as `""` and
+#' the text `NA` as `"NA"`, so that [tbl_csv()] tells them apart.
+#'
 #' @param x A `vectra_node` (lazy query) or a `data.frame`.
 #' @param path File path for the output CSV file.
 #' @param ... Reserved for future use.

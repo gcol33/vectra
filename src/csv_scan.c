@@ -5,6 +5,7 @@
 #include "schema.h"
 #include "error.h"
 #include "grow.h"
+#include "civil_time.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -49,31 +50,39 @@ static const char *gbuf_str(GBuf *g) {
 /*  Growable pointer array for fields                                  */
 /* ------------------------------------------------------------------ */
 
+/* One field: its unquoted text, and whether it was written in quotes. */
 typedef struct {
-    char    **items;
+    char *text;
+    int   quoted;
+} CsvField;
+
+typedef struct {
+    CsvField *items;
     int64_t   n;
     int64_t   cap;
 } FieldVec;
 
 static void fv_init(FieldVec *v) {
     v->cap = 32;
-    v->items = (char **)malloc((size_t)v->cap * sizeof(char *));
+    v->items = (CsvField *)malloc((size_t)v->cap * sizeof(CsvField));
     if (!v->items) vectra_error("alloc failed for FieldVec");
     v->n = 0;
 }
 
-static void fv_push(FieldVec *v, const char *s, int64_t len) {
-    vec_grow_to((void **)&v->items, &v->cap, v->n + 1, sizeof(char *),
+static void fv_push(FieldVec *v, const char *s, int64_t len, int quoted) {
+    vec_grow_to((void **)&v->items, &v->cap, v->n + 1, sizeof(CsvField),
                 "FieldVec");
     char *copy = (char *)malloc((size_t)(len + 1));
     if (!copy) vectra_error("alloc failed for field copy");
     memcpy(copy, s, (size_t)len);
     copy[len] = '\0';
-    v->items[v->n++] = copy;
+    v->items[v->n].text = copy;
+    v->items[v->n].quoted = quoted;
+    v->n++;
 }
 
 static void fv_free_items(FieldVec *v) {
-    for (int64_t i = 0; i < v->n; i++) free(v->items[i]);
+    for (int64_t i = 0; i < v->n; i++) free(v->items[i].text);
     v->n = 0;
 }
 
@@ -152,7 +161,8 @@ static void csv_split_fields(const char *raw, int64_t raw_len,
     int64_t i = 0;
     while (i <= raw_len) {
         gbuf_clear(&field);
-        if (i < raw_len && raw[i] == '"') {
+        int quoted = i < raw_len && raw[i] == '"';
+        if (quoted) {
             /* Quoted field */
             i++; /* skip opening quote */
             while (i < raw_len) {
@@ -179,7 +189,7 @@ static void csv_split_fields(const char *raw, int64_t raw_len,
             }
         }
         const char *s = gbuf_str(&field);
-        fv_push(fields, s, field.len);
+        fv_push(fields, s, field.len, quoted);
         if (i < raw_len && raw[i] == delim) i++; /* skip delimiter */
         else break;
     }
@@ -191,10 +201,13 @@ static void csv_split_fields(const char *raw, int64_t raw_len,
 /* ------------------------------------------------------------------ */
 
 static int is_na_field(const char *s) {
-    return (s[0] == '\0') ||
-           (s[0] == 'N' && s[1] == 'A' && s[2] == '\0') ||
-           (s[0] == 'n' && s[1] == 'a' && s[2] == '\0') ||
-           (s[0] == 'N' && s[1] == 'a' && s[2] == '\0');
+    return csv_is_na_text(s, (int64_t)strlen(s));
+}
+
+/* In a character column quotes mark a string: "" is the empty string and "NA"
+   the text NA, while the bare field is a missing value. */
+static int is_na_string(const CsvField *f) {
+    return !f->quoted && is_na_field(f->text);
 }
 
 static int try_parse_int64(const char *s, int64_t *out) {
@@ -246,7 +259,7 @@ static VecType *csv_infer_types(ByteReader *rd, int n_cols, int64_t infer_n,
         csv_split_fields(line.data, line.len, &fields, delim);
         int nc = fields.n < n_cols ? fields.n : n_cols;
         for (int c = 0; c < nc; c++) {
-            const char *val = fields.items[c];
+            const char *val = fields.items[c].text;
             if (is_na_field(val)) continue; /* NA doesn't constrain type */
 
             if (state[c] == 4) continue; /* already string, can't upgrade */
@@ -312,13 +325,23 @@ static VecType *csv_infer_types(ByteReader *rd, int n_cols, int64_t infer_n,
    Sets validity bits. Returns 1 when a non-NA token failed to parse to the
    inferred column type (the cell is set to NA as documented for guess_max,
    but the caller latches this so the loss is reported once instead of being
-   silent); returns 0 for a genuine NA or a successful parse. */
-static int csv_parse_cell(VecArray *col, int64_t i, const char *val) {
+   silent); returns 0 for a genuine NA or a successful parse. A `form` of 'D'
+   or 'T' reads an ISO 8601 date (as days) or date-time (as UTC seconds). */
+static int csv_parse_cell(VecArray *col, int64_t i, const char *val, char form) {
     if (is_na_field(val)) {
         vec_array_set_null(col, i);
         return 0;
     }
     vec_array_set_valid(col, i);
+
+    if (form) {
+        int64_t len = (int64_t)strlen(val), days;
+        int ok = form == 'D' ? civil_parse_date(val, len, &days)
+                             : civil_parse_datetime(val, len, &col->buf.dbl[i]);
+        if (!ok) { vec_array_set_null(col, i); return 1; }
+        if (form == 'D') col->buf.dbl[i] = (double)days;
+        return 0;
+    }
 
     switch (col->type) {
     case VEC_INT64:
@@ -374,7 +397,7 @@ static VecBatch *csv_read_batch(CsvScanNode *sn) {
 
     /* Store raw field values: fields_store[row][col] */
     int64_t rows_cap = batch_size < 1024 ? batch_size : 1024;
-    char ***rows_data = (char ***)malloc((size_t)rows_cap * sizeof(char **));
+    CsvField **rows_data = (CsvField **)malloc((size_t)rows_cap * sizeof(CsvField *));
     if (!rows_data) vectra_error("alloc failed for CSV rows");
     int64_t n_rows = 0;
 
@@ -389,23 +412,21 @@ static VecBatch *csv_read_batch(CsvScanNode *sn) {
 
         if (n_rows >= rows_cap) {
             rows_cap *= 2;
-            rows_data = (char ***)realloc(rows_data,
-                                           (size_t)rows_cap * sizeof(char **));
+            rows_data = (CsvField **)realloc(rows_data,
+                                             (size_t)rows_cap * sizeof(CsvField *));
             if (!rows_data) vectra_error("realloc failed for CSV rows");
         }
 
-        /* Copy field values */
-        char **row = (char **)malloc((size_t)n_cols * sizeof(char *));
+        /* Move the fields' text into the row; a missing field is NA */
+        CsvField *row = (CsvField *)malloc((size_t)n_cols * sizeof(CsvField));
         if (!row) vectra_error("alloc failed for row fields");
         for (int c = 0; c < n_cols; c++) {
             if (c < fields.n) {
-                int64_t len = (int64_t)strlen(fields.items[c]);
-                row[c] = (char *)malloc((size_t)(len + 1));
-                memcpy(row[c], fields.items[c], (size_t)(len + 1));
+                row[c] = fields.items[c];
+                fields.items[c].text = NULL;
             } else {
-                /* Missing field → NA */
-                row[c] = (char *)malloc(1);
-                row[c][0] = '\0';
+                row[c].text = vec_strdup("");
+                row[c].quoted = 0;
             }
         }
         rows_data[n_rows] = row;
@@ -438,8 +459,8 @@ static VecBatch *csv_read_batch(CsvScanNode *sn) {
             /* Two-pass for strings: compute total length, then fill */
             int64_t total_len = 0;
             for (int64_t r = 0; r < n_rows; r++) {
-                if (!is_na_field(rows_data[r][c]))
-                    total_len += (int64_t)strlen(rows_data[r][c]);
+                if (!is_na_string(&rows_data[r][c]))
+                    total_len += (int64_t)strlen(rows_data[r][c].text);
             }
             free(arr.buf.str.data);  /* free 1-byte from vec_array_alloc */
             arr.buf.str.data = (char *)malloc(
@@ -451,20 +472,20 @@ static VecBatch *csv_read_batch(CsvScanNode *sn) {
             int64_t offset = 0;
             for (int64_t r = 0; r < n_rows; r++) {
                 arr.buf.str.offsets[r] = offset;
-                if (is_na_field(rows_data[r][c])) {
+                if (is_na_string(&rows_data[r][c])) {
                     vec_array_set_null(&arr, r);
                 } else {
                     vec_array_set_valid(&arr, r);
-                    int64_t slen = (int64_t)strlen(rows_data[r][c]);
+                    int64_t slen = (int64_t)strlen(rows_data[r][c].text);
                     memcpy(arr.buf.str.data + offset,
-                           rows_data[r][c], (size_t)slen);
+                           rows_data[r][c].text, (size_t)slen);
                     offset += slen;
                 }
             }
             arr.buf.str.offsets[n_rows] = offset;
         } else {
             for (int64_t r = 0; r < n_rows; r++) {
-                if (csv_parse_cell(&arr, r, rows_data[r][c]) &&
+                if (csv_parse_cell(&arr, r, rows_data[r][c].text, sn->col_forms[c]) &&
                     !sn->coercion_warned && !sn->coercion_pending) {
                     /* Latch the first column whose value did not fit the
                        inferred type; the main-thread return path warns once. */
@@ -480,7 +501,7 @@ static VecBatch *csv_read_batch(CsvScanNode *sn) {
     /* Free raw data */
     for (int64_t r = 0; r < n_rows; r++) {
         for (int c = 0; c < n_cols; c++)
-            free(rows_data[r][c]);
+            free(rows_data[r][c].text);
         free(rows_data[r]);
     }
     free(rows_data);
@@ -523,6 +544,7 @@ static void csv_scan_free(VecNode *self) {
     CsvScanNode *sn = (CsvScanNode *)self;
     if (sn->reader) sn->reader->close_fn(sn->reader);
     free(sn->col_types);
+    free(sn->col_forms);
     vec_schema_free(&sn->base.output_schema);
     free(sn);
 }
@@ -534,7 +556,8 @@ static void csv_scan_free(VecNode *self) {
 CsvScanNode *csv_scan_node_create(const char *path, int64_t batch_size,
                                   char delim, int64_t guess_max,
                                   const char *const *ov_names,
-                                  const int *ov_types, int n_ov) {
+                                  const int *ov_types,
+                                  const char *const *ov_classes, int n_ov) {
     if (delim == '\0') delim = ',';
     /* guess_max <= 0 means infer over the whole file (correct for columns whose
        type only becomes apparent past the default window, at the cost of an
@@ -579,6 +602,9 @@ CsvScanNode *csv_scan_node_create(const char *path, int64_t batch_size,
 
     /* Infer types from first N rows */
     VecType *col_types = csv_infer_types(rd, n_cols, guess_max, delim);
+    char *col_forms = (char *)calloc((size_t)n_cols, 1);
+    const char **col_classes = (const char **)calloc((size_t)n_cols, sizeof(char *));
+    if (!col_forms || !col_classes) vectra_error("alloc failed for col types");
 
     /* Apply explicit per-column type overrides (e.g. force a zero-padded ID
        column to character so inference does not numericize it). Unknown names
@@ -586,14 +612,19 @@ CsvScanNode *csv_scan_node_create(const char *path, int64_t batch_size,
     for (int j = 0; j < n_ov; j++) {
         int found = -1;
         for (int c = 0; c < n_cols; c++)
-            if (strcmp(header_fields.items[c], ov_names[j]) == 0) { found = c; break; }
+            if (strcmp(header_fields.items[c].text, ov_names[j]) == 0) { found = c; break; }
         if (found < 0) {
             free(col_types);
+            free(col_forms);
+            free(col_classes);
             fv_free(&header_fields);
             rd->close_fn(rd);
             vectra_error("col_types: column '%s' not found in CSV header", ov_names[j]);
         }
         col_types[found] = (VecType)ov_types[j];
+        col_classes[found] = ov_classes[j];
+        col_forms[found] = !ov_classes[j] ? 0
+                         : strcmp(ov_classes[j], "Date") == 0 ? 'D' : 'T';
     }
 
     /* Seek back to data start for reading */
@@ -602,10 +633,13 @@ CsvScanNode *csv_scan_node_create(const char *path, int64_t batch_size,
     /* Build schema */
     char **names = (char **)malloc((size_t)n_cols * sizeof(char *));
     for (int i = 0; i < n_cols; i++)
-        names[i] = header_fields.items[i];
+        names[i] = header_fields.items[i].text;
 
     VecSchema schema = vec_schema_create(n_cols, names, col_types);
     free(names); /* schema deep-copies */
+    for (int i = 0; i < n_cols; i++)
+        schema.col_annotations[i] = vec_strdup(col_classes[i]);
+    free(col_classes);
 
     /* Create node */
     CsvScanNode *sn = (CsvScanNode *)calloc(1, sizeof(CsvScanNode));
@@ -615,6 +649,7 @@ CsvScanNode *csv_scan_node_create(const char *path, int64_t batch_size,
     sn->data_start = data_start;
     sn->n_file_cols = n_cols;
     sn->col_types = col_types;
+    sn->col_forms = col_forms;
     sn->batch_size = batch_size > 0 ? batch_size : 65536;
     sn->delim = delim;
     sn->exhausted = 0;

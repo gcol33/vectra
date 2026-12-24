@@ -28,9 +28,12 @@ whole file, at the cost of an extra read pass.}
 
 \item{col_types}{Optional named character vector forcing the type of specific
 columns, overriding inference. Names are column names; values are one of
-\code{"character"}, \code{"double"}, \code{"integer"}, or \code{"logical"}. Use this to keep a
-zero-padded identifier column (ZIP codes, accession IDs) as text instead of
-letting it be read as a number, e.g. \code{col_types = c(zip = "character")}.}
+\code{"character"}, \code{"double"}, \code{"integer"}, \code{"logical"}, \code{"Date"}, or
+\code{"POSIXct"}. Use this to keep a zero-padded identifier column (ZIP codes,
+accession IDs) as text instead of letting it be read as a number, e.g.
+\code{col_types = c(zip = "character")}, and to read ISO 8601 dates
+(\code{2024-03-01}) and date-times (\verb{2024-03-01T12:30:00Z}; without an offset
+taken as UTC), which are otherwise read as text.}
 }
 \value{
 A \code{vectra_node} object representing a lazy scan of the file.
@@ -48,6 +51,10 @@ occurrence exports, TSV dumps) and semicolon-separated files (many European
 exports) are read natively without a transcode step. Quoting follows RFC
 4180 for every delimiter: a field wrapped in double quotes may contain the
 delimiter, newlines, and doubled quotes.
+
+An empty field and the text \code{NA} are read as \code{NA}. In a character column this
+holds for a field without quotes only: \code{""} is the empty string and \code{"NA"}
+the two letters.
 }
 \examples{
 f <- tempfile(fileext = ".csv")

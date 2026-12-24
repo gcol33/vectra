@@ -144,7 +144,9 @@ tbl_csv(tsv, delim = "\t") |>
 
 Quoting follows RFC 4180 for any delimiter: a field wrapped in double quotes may
 contain the delimiter, newlines, and doubled quotes, so a tab inside a quoted
-field in a `delim = "\t"` file stays part of that field.
+field in a `delim = "\t"` file stays part of that field. In a character column
+an empty field and a bare `NA` are missing values, while `""` in quotes is the
+empty string and `"NA"` in quotes the two letters.
 
 `write_csv()` streams from any node. It writes a standard comma-separated file
 with a header row. There is no gzip output option; if we need compressed output,
@@ -161,6 +163,22 @@ tbl(f) |>
 
 # Verify the output
 read.csv(out_csv) |> head()
+```
+
+`Date` columns are written as ISO 8601 dates and `POSIXct` columns as ISO 8601
+date-times in UTC. `tbl_csv()` reads such text as character unless `col_types`
+names the class:
+
+```{r csv-dates}
+visits <- data.frame(
+  day  = as.Date(c("2024-03-01", "2024-03-02")),
+  seen = as.POSIXct(c("2024-03-01 12:30:00", "2024-03-02 08:15:00"), tz = "UTC")
+)
+write_csv(visits, out_csv)
+readLines(out_csv)
+
+tbl_csv(out_csv, col_types = c(day = "Date", seen = "POSIXct")) |>
+  collect()
 ```
 
 CSV has no predicate pushdown or column pruning. Every row and every column is

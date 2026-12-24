@@ -21,6 +21,15 @@ For \code{vectra_node} inputs, data is streamed batch-by-batch to disk without
 materializing the full result in memory. For \code{data.frame} inputs, the data
 is written directly.
 }
+\details{
+\code{Date} columns are written as ISO 8601 dates (\code{2024-03-01}) and \code{POSIXct}
+columns as ISO 8601 date-times in UTC (\verb{2024-03-01T12:30:00Z}, with up to six
+decimals of a second when there are any). Read them back with
+\code{tbl_csv(path, col_types = c(day = "Date", time = "POSIXct"))}.
+
+A missing value is written as \code{NA}. An empty string is written as \code{""} and
+the text \code{NA} as \code{"NA"}, so that \code{\link[=tbl_csv]{tbl_csv()}} tells them apart.
+}
 \examples{
 f <- tempfile(fileext = ".vtr")
 write_vtr(mtcars[1:5, ], f)

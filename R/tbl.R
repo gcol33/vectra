@@ -37,6 +37,10 @@ tbl <- function(path) {
 #' 4180 for every delimiter: a field wrapped in double quotes may contain the
 #' delimiter, newlines, and doubled quotes.
 #'
+#' An empty field and the text `NA` are read as `NA`. In a character column this
+#' holds for a field without quotes only: `""` is the empty string and `"NA"`
+#' the two letters.
+#'
 #' @param path Path to a delimited text file, optionally gzip-compressed.
 #' @param batch_size Number of rows per batch (default 65536).
 #' @param delim Single-character field separator (default `","`). Use `"\t"`
@@ -48,9 +52,12 @@ tbl <- function(path) {
 #'   whole file, at the cost of an extra read pass.
 #' @param col_types Optional named character vector forcing the type of specific
 #'   columns, overriding inference. Names are column names; values are one of
-#'   `"character"`, `"double"`, `"integer"`, or `"logical"`. Use this to keep a
-#'   zero-padded identifier column (ZIP codes, accession IDs) as text instead of
-#'   letting it be read as a number, e.g. `col_types = c(zip = "character")`.
+#'   `"character"`, `"double"`, `"integer"`, `"logical"`, `"Date"`, or
+#'   `"POSIXct"`. Use this to keep a zero-padded identifier column (ZIP codes,
+#'   accession IDs) as text instead of letting it be read as a number, e.g.
+#'   `col_types = c(zip = "character")`, and to read ISO 8601 dates
+#'   (`2024-03-01`) and date-times (`2024-03-01T12:30:00Z`; without an offset
+#'   taken as UTC), which are otherwise read as text.
 #'
 #' @return A `vectra_node` object representing a lazy scan of the file.
 #'

@@ -2,63 +2,13 @@
 #include "array.h"
 #include "scalar_ops.h"
 #include "coerce.h"
+#include "civil_time.h"
 #include "hash.h"
 #include "error.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
-
-/* Civil-date arithmetic (Howard Hinnant's public-domain algorithms), exact for
-   the full range including negative (pre-1970) days. Used instead of the C
-   library gmtime/timegm, which reject a negative time_t on Windows (gmtime_s
-   returns EINVAL and leaves the struct at -1, silently producing year 1899). */
-static void civil_from_days(int64_t z, int *yy, int *mm, int *dd) {
-    z += 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    int64_t doe = z - era * 146097;                 /* [0, 146096] */
-    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int64_t y   = yoe + era * 400;
-    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    int64_t mp  = (5 * doy + 2) / 153;              /* [0, 11] */
-    int64_t d   = doy - (153 * mp + 2) / 5 + 1;     /* [1, 31] */
-    int64_t m   = mp < 10 ? mp + 3 : mp - 9;        /* [1, 12] */
-    *yy = (int)(y + (m <= 2));
-    *mm = (int)m;
-    *dd = (int)d;
-}
-
-static int64_t days_from_civil(int y, int m, int d) {
-    int64_t yy  = y - (m <= 2);
-    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
-    int64_t yoe = yy - era * 400;
-    int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
-    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + doe - 719468;
-}
-
-/* Split epoch seconds (possibly negative, UTC) into calendar fields. */
-static void civil_from_secs(double secs, int *Y, int *Mo, int *D,
-                            int *h, int *mi, int *s) {
-    int64_t days = (int64_t)floor(secs / 86400.0);
-    int64_t rem  = (int64_t)floor(secs - (double)days * 86400.0);  /* [0,86400) */
-    if (rem < 0) { rem += 86400; days -= 1; }
-    if (rem >= 86400) { rem -= 86400; days += 1; }
-    civil_from_days(days, Y, Mo, D);
-    *h  = (int)(rem / 3600);
-    *mi = (int)((rem % 3600) / 60);
-    *s  = (int)(rem % 60);
-}
-
-static int date_is_leap(int y) {
-    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
-}
-
-static int date_days_in_month(int y, int m) {
-    static const int dim[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
-    if (m == 2 && date_is_leap(y)) return 29;
-    return dim[m - 1];
-}
 
 /* Decide whether a datetime operand's numeric value is in days (Date) or
    seconds (POSIXct). Prefer the parse-time scale resolved from the column's
@@ -115,31 +65,14 @@ VecArray *vec_expr_eval_extended(VecExprKind op, const VecExpr *expr,
         for (int64_t i = 0; i < n; i++) {
             if (!vec_array_is_valid(s, i)) { vec_array_set_null(out, i); continue; }
             int64_t so = s->buf.str.offsets[i];
-            int64_t slen = s->buf.str.offsets[i + 1] - so;
-            /* Parse YYYY-MM-DD format */
-            if (slen < 10) { vec_array_set_null(out, i); continue; }
-            const char *p = s->buf.str.data + so;
-            /* Require the exact YYYY-MM-DD shape with digit fields and a single
-               separator character ('-' or '/', consistent across both slots, as
-               base R's default tryFormats accepts both %Y-%m-%d and %Y/%m/%d);
-               validate the day against the actual month length so "2021-02-30"
-               is rejected (returns NA, as base R does) rather than normalized to
-               a bogus date. */
-            char sepc = p[4];
-            int ok = ((sepc == '-' || sepc == '/') && p[7] == sepc);
-            for (int j = 0; ok && j < 10; j++)
-                if (j != 4 && j != 7 && (p[j] < '0' || p[j] > '9')) ok = 0;
-            if (!ok) { vec_array_set_null(out, i); continue; }
-            int year = (p[0]-'0')*1000 + (p[1]-'0')*100 + (p[2]-'0')*10 + (p[3]-'0');
-            int mon  = (p[5]-'0')*10 + (p[6]-'0');
-            int mday = (p[8]-'0')*10 + (p[9]-'0');
-            if (mon < 1 || mon > 12 || mday < 1 ||
-                mday > date_days_in_month(year, mon)) {
+            int64_t days;
+            if (!civil_parse_date(s->buf.str.data + so,
+                                  s->buf.str.offsets[i + 1] - so, &days)) {
                 vec_array_set_null(out, i);
                 continue;
             }
             vec_array_set_valid(out, i);
-            out->buf.dbl[i] = (double)days_from_civil(year, mon, mday);
+            out->buf.dbl[i] = (double)days;
         }
         vec_array_free(s); free(s);
         return out;
