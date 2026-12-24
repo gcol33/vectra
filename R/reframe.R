@@ -44,14 +44,24 @@ reframe.vectra_node <- function(.data, ...) {
     as.data.frame(results, stringsAsFactors = FALSE)
   } else {
     # Grouped: split-apply-combine
-    pieces <- split(df, .reframe_group_id(df[groups]))
-
-    result_list <- lapply(pieces, function(chunk) {
-      env <- list2env(chunk, parent = parent.frame())
-      results <- lapply(seq_along(dots), function(i) {
-        eval(dots[[i]], envir = env)
-      })
+    caller <- parent.frame()
+    eval_dots <- function(chunk) {
+      env <- list2env(chunk, parent = caller)
+      results <- lapply(dots, eval, envir = env)
       names(results) <- dot_names
+      results
+    }
+
+    # No group: the expressions run once on the empty input, which gives the
+    # output columns their types.
+    if (nrow(df) == 0L) {
+      results <- lapply(suppressWarnings(eval_dots(df)), `[`, 0L)
+      return(cbind(df[groups], as.data.frame(results, stringsAsFactors = FALSE)))
+    }
+
+    pieces <- split(df, .reframe_group_id(df[groups]))
+    result_list <- lapply(pieces, function(chunk) {
+      results <- eval_dots(chunk)
       n <- max(vapply(results, length, integer(1)))
       # Key columns
       key_df <- chunk[rep(1, n), groups, drop = FALSE]

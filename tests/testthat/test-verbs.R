@@ -385,3 +385,18 @@ test_that("relocate accepts an anchor that is among the moved columns", {
   expect_error(relocate(tbl(f), a, .after = starts_with("zzz")),
                ".after selects no column")
 })
+
+test_that("reframe() of a grouped input without rows keeps the output columns", {
+  df <- data.frame(g = factor(c("a", "b")), x = c(1.5, 2), s = c("u", "v"))
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  empty <- function() tbl(f) |> filter(x > 10) |> group_by(g)
+  r <- expect_no_warning(reframe(empty(), r = range(x), s = toupper(s), n = length(x)))
+  full <- tbl(f) |> group_by(g) |> reframe(r = range(x), s = toupper(s), n = length(x))
+  expect_s3_class(r, "data.frame")
+  expect_equal(nrow(r), 0L)
+  expect_identical(vapply(r, typeof, ""), vapply(full, typeof, ""))
+  expect_identical(levels(r$g), levels(full$g))
+  expect_equal(nrow(rbind(r, full)), nrow(full))
+})

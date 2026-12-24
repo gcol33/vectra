@@ -125,6 +125,8 @@
   and 2 where both are 2.
 * `as.character()`, `paste()` and `paste0()` of negative zero give `"0"`, as
   base R does; they gave `"-0"`.
+* `reframe()` of a grouped input without rows returns a data.frame with no rows
+  and the output columns in their types; it returned `NULL`.
 * A factor is ordered by its levels, as in base R and dplyr, in `arrange()`,
   `slice_min()`, `slice_max()`, the ranking functions (`row_number(f)`,
   `min_rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`), and in the
