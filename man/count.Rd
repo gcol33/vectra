@@ -18,7 +18,9 @@ tally(x, wt = NULL, sort = FALSE, name = NULL)
 
 \item{sort}{If \code{TRUE}, sort output in descending order of \code{n}.}
 
-\item{name}{Name of the count column (default \code{"n"}).}
+\item{name}{Name of the count column. The default is \code{"n"}, or \code{"nn"} (with
+a message) when a grouping column is already called \code{n}, and so on. A
+\code{name} that is a grouping column replaces that column, as in dplyr.}
 }
 \value{
 A \code{vectra_node} with group columns and a count column.

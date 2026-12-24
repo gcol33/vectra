@@ -486,3 +486,18 @@ test_that("negative zero is written as 0", {
   expect_equal(tbl(f) |> group_by(k = as.character(x)) |> summarise(n = n()) |>
                  collect() |> nrow(), 2)
 })
+
+test_that("grepl() of a missing string is FALSE, as in base R", {
+  s <- c("abc", NA, "", "NA", "x")
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(data.frame(s = s), f)
+  r <- tbl(f) |>
+    mutate(a = grepl("a", s), b = grepl("a", s, fixed = TRUE), n = !grepl("A", s)) |>
+    collect()
+  expect_identical(r$a, grepl("a", s))
+  expect_identical(r$b, grepl("a", s, fixed = TRUE))
+  expect_identical(r$n, !grepl("A", s))
+  expect_identical(tbl(f) |> filter(!grepl("a", s)) |> collect() |> getElement("s"),
+                   s[!grepl("a", s)])
+})

@@ -59,3 +59,36 @@ test_that("tally with wt sums the weight column", {
   expect_equal(result$n[result$g == "a"], 30)
   expect_equal(result$n[result$g == "b"], 5)
 })
+
+test_that("the count column never duplicates a grouping column", {
+  df <- data.frame(g = c("a", "b", "a"), n = c(1, 2, 2))
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+
+  # A name equal to a key replaces the key, as in dplyr
+  expect_equal(tbl(f) |> count(g, name = "g") |> collect(), data.frame(g = c(2, 1)))
+  expect_equal(tbl(f) |> count(g, name = "g", sort = TRUE) |> collect(),
+               data.frame(g = c(2, 1)))
+  expect_equal(tbl(f) |> group_by(g) |> tally(name = "g") |> collect(),
+               data.frame(g = c(2, 1)))
+
+  # The default name gives way to a key called n
+  expect_message(r <- tbl(f) |> count(n) |> collect(), "`nn`")
+  expect_equal(r, data.frame(n = c(1, 2), nn = c(1, 2)))
+  expect_message(r <- tbl(f) |> group_by(n) |> tally() |> collect(), "`nn`")
+  expect_named(r, c("n", "nn"))
+  expect_no_message(r <- tbl(f) |> count(n, name = "k") |> collect())
+  expect_named(r, c("n", "k"))
+})
+
+test_that("summarise() onto a grouping column replaces it", {
+  df <- data.frame(g = c("a", "b", "a"), h = c(1, 1, 2), v = c(1, 2, 4))
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  r <- tbl(f) |> group_by(g, h) |> summarise(s = max(v), g = sum(v)) |> collect()
+  expect_equal(as.data.frame(r), data.frame(g = c(1, 4, 2), h = c(1, 2, 1), s = c(1, 4, 2)))
+  r <- tbl(f) |> group_by(g) |> summarise(g = sum(v) / n()) |> collect()
+  expect_equal(r, data.frame(g = c(2.5, 2)))
+})

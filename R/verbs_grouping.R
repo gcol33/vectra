@@ -7,7 +7,16 @@
 #
 # Groups come out sorted by key. The node orders a factor key by its labels, so
 # a grouping with a factor among its keys is put into level order afterwards.
+#
+# An aggregate named like a key takes the key's place in the output, as in
+# dplyr: column names are unique in a node, and the later assignment wins.
 .group_agg_node <- function(node, key_names, agg_specs, mem = vectra_mem()) {
+  out_names <- vapply(agg_specs, function(s) s$name, character(1))
+  clash <- out_names %in% key_names
+  hidden <- sprintf(".__agg_%s__", out_names[clash])
+  agg_specs[clash] <- Map(function(s, nm) { s$name <- nm; s },
+                          agg_specs[clash], hidden)
+
   out <- .Call(C_group_agg_node, node, key_names, agg_specs, as.numeric(mem))
 
   key <- .order_keys(out, key_names)
@@ -16,6 +25,13 @@
       .Call(C_sort_node, key$node, key$cols, logical(length(key$cols)),
             as.numeric(mem)), key)
 
+  if (any(clash)) {
+    cols <- c(key_names, out_names[!clash])
+    exprs <- vector("list", length(cols))
+    exprs[match(out_names[clash], cols)] <-
+      lapply(hidden, function(nm) list(kind = "col_ref", name = nm))
+    out <- .Call(C_project_node, out, cols, exprs)
+  }
   out
 }
 
@@ -293,7 +309,7 @@ summarise.vectra_node <- function(.data, ..., .groups = NULL) {
     agg_node <- .derive_node(.data, new_xptr, groups = NULL)
     agg_node <- .apply_mutate_dots(agg_node, post_dots, parent.frame())
     final_schema <- .Call(C_node_schema, agg_node$.node)
-    sel_names <- c(key_names, dot_names)
+    sel_names <- unique(c(key_names, dot_names))
     sel_exprs <- lapply(sel_names, function(nm)
       serialize_expr(as.name(nm), parent.frame(), final_schema$name))
     new_xptr <- .Call(C_project_node, agg_node$.node, sel_names, sel_exprs)
@@ -348,7 +364,9 @@ ungroup.vectra_node <- function(x, ...) {
 #' @param ... Grouping columns, resolved as in [group_by()].
 #' @param wt Column to weight by (unquoted). If `NULL`, counts rows.
 #' @param sort If `TRUE`, sort output in descending order of `n`.
-#' @param name Name of the count column (default `"n"`).
+#' @param name Name of the count column. The default is `"n"`, or `"nn"` (with
+#'   a message) when a grouping column is already called `n`, and so on. A
+#'   `name` that is a grouping column replaces that column, as in dplyr.
 #'
 #' @return A `vectra_node` with group columns and a count column.
 #'
@@ -379,7 +397,7 @@ count.vectra_node <- function(x, ..., wt = NULL, sort = FALSE, name = NULL) {
   # count columns, as dplyr does (group_by(g) |> count(b) counts per g, b).
   existing <- if (!is.null(x$.groups)) x$.groups else character(0)
   grp_names <- unique(c(existing, res$keys))
-  cnt_name <- if (!is.null(name)) name else "n"
+  cnt_name <- .count_name(name, grp_names)
   wt_expr <- rlang::quo_squash(rlang::enquo(wt))
 
   # Build the grouped summarise
@@ -412,9 +430,9 @@ tally.vectra_node <- function(x, wt = NULL, sort = FALSE, name = NULL) {
     stop(sprintf("sort must be TRUE or FALSE, got %s", deparse(sort)))
   if (!is.null(name) && (!is.character(name) || length(name) != 1))
     stop(sprintf("name must be NULL or a single string, got %s of length %d", class(name)[1], length(name)))
-  cnt_name <- if (!is.null(name)) name else "n"
-  wt_expr <- rlang::quo_squash(rlang::enquo(wt))
   key_names <- if (!is.null(x$.groups)) x$.groups else character(0)
+  cnt_name <- .count_name(name, key_names)
+  wt_expr <- rlang::quo_squash(rlang::enquo(wt))
 
   wt <- .count_wt_agg(x, wt_expr, cnt_name, parent.frame())
   node <- wt$node
@@ -426,6 +444,18 @@ tally.vectra_node <- function(x, wt = NULL, sort = FALSE, name = NULL) {
     return(.derive_node(node, sort_xptr, groups = NULL))
   }
   .derive_node(node, new_xptr, groups = NULL)
+}
+
+# The name of the count column: `name` when given, else "n" with as many further
+# "n" in front as it takes to differ from the grouping columns.
+.count_name <- function(name, groups) {
+  if (!is.null(name)) return(name)
+  name <- "n"
+  while (name %in% groups) name <- paste0("n", name)
+  if (name != "n")
+    message(sprintf("Storing counts in `%s`, as `n` already present in input. ", name),
+            "Use `name = \"new_name\"` to pick a new name.")
+  name
 }
 
 # Build the aggregation spec (and, if needed, a hidden weight column) for

@@ -320,8 +320,9 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
             #endif
             for (int64_t i = 0; i < n; i++) {
                 if (!sc || failed) continue;
-                if (!vec_array_is_valid(s, i)) { vec_array_set_null(out, i); continue; }
+                /* A missing string matches no pattern. */
                 vec_array_set_valid(out, i);
+                if (!vec_array_is_valid(s, i)) { out->buf.bln[i] = 0; continue; }
                 int64_t so = s->buf.str.offsets[i];
                 int found = vec_regex_search(re, sc, s->buf.str.data + so,
                                              s->buf.str.offsets[i + 1] - so,

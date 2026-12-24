@@ -246,7 +246,8 @@ every character. Regular expressions are covered in the next section.
 ### Filtering with grepl
 
 `grepl(pattern, x, fixed = TRUE)` returns a boolean column that is `TRUE`
-wherever the pattern appears as a literal substring. We use it here to find
+wherever the pattern appears as a literal substring and `FALSE` elsewhere,
+missing strings included, as in base R. We use it here to find
 all records where the observer's surname contains "Smith".
 
 ```{r grepl-fixed}
