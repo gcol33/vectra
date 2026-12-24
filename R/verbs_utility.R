@@ -89,6 +89,10 @@ relocate.vectra_node <- function(.data, ..., .before = NULL, .after = NULL) {
     asel <- tidyselect::eval_select(rlang::enquo(.after), data = proxy)
     unname(existing[asel])
   } else NULL
+  if (!is.null(.before) && length(.before) == 0L)
+    stop(".before selects no column")
+  if (!is.null(.after) && length(.after) == 0L)
+    stop(".after selects no column")
 
   remaining <- setdiff(existing, to_move)
 

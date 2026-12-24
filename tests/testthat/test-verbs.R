@@ -380,4 +380,8 @@ test_that("relocate accepts an anchor that is among the moved columns", {
                c("b", "c", "d", "a"))
   expect_equal(names(collect(relocate(tbl(f), d, .before = a))),
                c("d", "a", "b", "c"))
+  expect_error(relocate(tbl(f), a, .before = starts_with("zzz")),
+               ".before selects no column")
+  expect_error(relocate(tbl(f), a, .after = starts_with("zzz")),
+               ".after selects no column")
 })
