@@ -1,9 +1,8 @@
 # String functions count and match characters, not bytes, and regular
 # expressions follow base R's default syntax.
 
-str_tbl <- function(s, env = parent.frame()) {
+str_tbl <- function(s) {
   f <- tempfile(fileext = ".vtr")
-  withr::defer(unlink(f), envir = env)
   write_vtr(data.frame(s = s, stringsAsFactors = FALSE), f)
   tbl(f)
 }
