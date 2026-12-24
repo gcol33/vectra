@@ -44,6 +44,41 @@
   longer fails with "builder type mismatch". After pruning, each input kept
   the column its own filter reads, and the inputs were then combined by
   position; they are now combined by column name.
+* `Date`, `POSIXct` and factor columns keep their class through verbs that
+  pass a column on unchanged. Before, only `filter()`, `arrange()`, `slice_*()`
+  and `bind_rows()` of a stored table returned them as stored; after
+  `select()`, `rename()`, `relocate()`, `mutate()`, `group_by()` with
+  `summarise()`, `distinct()`, a join, or a window function they came back as
+  plain numbers (days or seconds since 1970) or as character, and so did
+  every column of a table the optimizer read only in part. `min()`, `max()`,
+  `first()` and `last()` of such a column return its class too. With the
+  class lost, `year()`, `hour()` and the other date parts fell back to
+  guessing days or seconds from the size of the value, so
+  `select(t) |> mutate(h = hour(t))` on a `POSIXct` column near 1970 gave
+  wrong parts. A computed column (`d + 1`) is numeric as before.
+* `bind_rows()` of factor columns whose levels differ returns a character
+  column holding every value; it returned a factor with the first input's
+  levels and `NA` for each value of the other inputs outside them. A full join
+  on factor keys of different levels does the same for its key column.
+* `write_sqlite()` no longer crashes R on a table of a few megabytes or more.
+  Every leaf page was placed under one interior page, which holds about 500
+  of them (2 MB of rows); interior pages are now built in as many levels as
+  the table needs.
+* `write_sqlite()` of a table with many or long column names (for example 250
+  columns of 16 characters) wrote a file SQLite rejects as malformed, because
+  the `CREATE TABLE` statement was cut at 4096 bytes and its record did not
+  fit on the first page. The statement is written whole, on overflow pages
+  when needed.
+* `reframe()` keeps the rows whose grouping key is `NA` as a group of their
+  own; they were dropped.
+* `relocate()` accepts a `.before` or `.after` column that is itself being
+  moved, as in `relocate(d, .after = last_col())` with `d` already last; it
+  failed with "column not found".
+* `across()` with several functions returns its columns grouped by input
+  column (`x_sum`, `x_mean`, `y_sum`, `y_mean`), as dplyr does; they were
+  grouped by function.
+* `substring(x, first)` without `last` reads to the end of the string, as in
+  base R; it failed with "subscript out of bounds".
 
 # vectra 0.14.1
 
