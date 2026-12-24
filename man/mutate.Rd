@@ -19,8 +19,10 @@ Add or transform columns
 }
 \details{
 Supported expression types: arithmetic (\code{+}, \code{-}, \code{*}, \code{/}, \code{\%\%}),
-comparison, boolean, \code{is.na()}, \code{nchar()}, \code{substr()}, \code{grepl()} (fixed
-match only). Window functions (\code{row_number()}, \code{rank()}, \code{dense_rank()},
+comparison, boolean, \code{is.na()}, \code{nchar()}, \code{substr()}, \code{grepl()}, \code{sub()}
+and \code{gsub()} (regular expressions by default, as in base R; \code{nchar()} and
+\code{substr()} count characters, and a regex \code{.} matches one whole character).
+Window functions (\code{row_number()}, \code{rank()}, \code{dense_rank()},
 \code{lag()}, \code{lead()}, \code{cumsum()}, \code{cummean()}, \code{cummin()}, \code{cummax()}) are
 detected automatically and routed to a dedicated window node.
 

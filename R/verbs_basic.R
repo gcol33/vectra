@@ -218,8 +218,10 @@ select.vectra_node <- function(.data, ...) {
 #'
 #' @details
 #' Supported expression types: arithmetic (`+`, `-`, `*`, `/`, `%%`),
-#' comparison, boolean, `is.na()`, `nchar()`, `substr()`, `grepl()` (fixed
-#' match only). Window functions (`row_number()`, `rank()`, `dense_rank()`,
+#' comparison, boolean, `is.na()`, `nchar()`, `substr()`, `grepl()`, `sub()`
+#' and `gsub()` (regular expressions by default, as in base R; `nchar()` and
+#' `substr()` count characters, and a regex `.` matches one whole character).
+#' Window functions (`row_number()`, `rank()`, `dense_rank()`,
 #' `lag()`, `lead()`, `cumsum()`, `cummean()`, `cummin()`, `cummax()`) are
 #' detected automatically and routed to a dedicated window node.
 #'

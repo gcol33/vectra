@@ -6,54 +6,155 @@
 #include "string_distance.h"
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
-#include <regex.h>
 #include <math.h>
+#include "utf8.h"
+#include "unicode_tables.h"
+#include "vec_regex.h"
 #include "vec_omp.h"
 
-/* Case-insensitive byte compare: 1 if a[0..n) equals b[0..n) ignoring ASCII
-   case. Used for fixed (non-regex) matching with ignore.case = TRUE. */
-static inline int mem_ci_eq(const char *a, const char *b, size_t n) {
-    for (size_t k = 0; k < n; k++) {
-        if (tolower((unsigned char)a[k]) != tolower((unsigned char)b[k]))
-            return 0;
+/* Strings are UTF-8 and the string functions count and match whole
+   characters (Unicode code points), as base R does: nchar() and substr()
+   count characters, a regex `.` or bracket expression matches one character,
+   and case conversion maps every letter that has another case. */
+
+/* A growing byte buffer that becomes the data of a string column. */
+typedef struct {
+    char   *data;
+    int64_t len, cap;
+} StrBuf;
+
+static void strbuf_put(StrBuf *b, const char *p, int64_t n) {
+    if (n <= 0) return;
+    if (b->len + n > b->cap) {
+        int64_t cap = b->cap ? b->cap * 2 : 256;
+        while (cap < b->len + n) cap *= 2;
+        char *nd = (char *)realloc(b->data, (size_t)cap);
+        if (!nd) { free(b->data); vectra_error("alloc failed for string result"); }
+        b->data = nd;
+        b->cap = cap;
     }
-    return 1;
+    memcpy(b->data + b->len, p, (size_t)n);
+    b->len += n;
 }
 
-/* Expand regex backreferences (\1..\9) in replacement string.
-   Writes expanded replacement to dst, returns bytes written. */
-static inline int64_t backref_write(char *dst, const char *rep, int64_t rlen,
-                                     const regmatch_t *matches, int max_groups,
-                                     const char *cursor) {
-    int64_t w = 0;
+/* A string column of n rows whose offsets and validity the caller fills
+   while appending the row values to a StrBuf. */
+static VecArray *string_out_alloc(int64_t n) {
+    VecArray *out = (VecArray *)malloc(sizeof(VecArray));
+    if (!out) vectra_error("alloc failed for string result");
+    *out = vec_array_alloc(VEC_STRING, n);
+    return out;
+}
+
+/* Hand the bytes collected in b to the column as its data. */
+static void string_out_finish(VecArray *out, StrBuf *b, int64_t n) {
+    out->buf.str.offsets[n] = b->len;
+    if (b->data) {
+        free(out->buf.str.data);
+        out->buf.str.data = b->data;
+    }
+    out->buf.str.data_len = b->len;
+    b->data = NULL;
+}
+
+static VecRegex *regex_compile_or_error(const char *fn, const char *pattern,
+                                        int fixed, int ignore_case) {
+    char reason[128];
+    int flags = (fixed ? VEC_RE_LITERAL : 0) | (ignore_case ? VEC_RE_ICASE : 0);
+    VecRegex *re = vec_regex_compile(pattern, flags, reason, sizeof(reason));
+    if (!re)
+        vectra_error("%s: invalid regular expression '%s', reason '%s'",
+                     fn, pattern, reason);
+    return re;
+}
+
+static VecRegexScratch *regex_scratch_or_error(VecRegex *re, const char *fn) {
+    VecRegexScratch *sc = vec_regex_scratch_new(re);
+    if (!sc) {
+        vec_regex_free(re);
+        vectra_error("%s: alloc failed", fn);
+    }
+    return sc;
+}
+
+/* The highest group a replacement string refers to (\1 .. \9), or 0. */
+static int replacement_max_group(const char *rep, int64_t rlen) {
+    int max = 0;
+    for (int64_t j = 0; j + 1 < rlen; j++) {
+        if (rep[j] != '\\') continue;
+        if (rep[j + 1] >= '1' && rep[j + 1] <= '9' && rep[j + 1] - '0' > max)
+            max = rep[j + 1] - '0';
+        j++;
+    }
+    return max;
+}
+
+/* Append a replacement for one match in s. Read as base R reads it: \1 to
+   \9 stand for the text of a group (nothing if the group took no part), a
+   backslash before any other character gives that character, and a single
+   backslash at the end is dropped. */
+static void replacement_put(StrBuf *b, const char *rep, int64_t rlen,
+                            const char *s, const int64_t *caps, int ncap) {
     for (int64_t j = 0; j < rlen; ) {
-        if (rep[j] == '\\' && j + 1 < rlen && rep[j+1] >= '1' && rep[j+1] <= '9') {
-            int gi = rep[j+1] - '0';
-            if (gi < max_groups && matches[gi].rm_so >= 0) {
-                int64_t gl = matches[gi].rm_eo - matches[gi].rm_so;
-                memcpy(dst + w, cursor + matches[gi].rm_so, (size_t)gl);
-                w += gl;
+        if (rep[j] != '\\') {
+            int64_t k = j;
+            while (k < rlen && rep[k] != '\\') k++;
+            strbuf_put(b, rep + j, k - j);
+            j = k;
+        } else if (j + 1 >= rlen) {
+            j++;
+        } else if (rep[j + 1] >= '1' && rep[j + 1] <= '9') {
+            int g = rep[j + 1] - '0';
+            if (g < ncap && caps[2 * g] >= 0)
+                strbuf_put(b, s + caps[2 * g], caps[2 * g + 1] - caps[2 * g]);
+            j += 2;
+        } else {
+            strbuf_put(b, rep + j + 1, 1);
+            j += 2;
+        }
+    }
+}
+
+/* toupper() / tolower(): every character with a one-to-one mapping to the
+   other case is replaced by it. */
+static VecArray *case_convert(const VecArray *s, int to_upper) {
+    VecArray *out = vec_coerce(s, VEC_STRING);
+    char *d = out->buf.str.data;
+    int64_t dlen = out->buf.str.data_len;
+    if (vec_utf8_is_ascii(d, dlen)) {
+        for (int64_t i = 0; i < dlen; i++) {
+            unsigned char c = (unsigned char)d[i];
+            if (to_upper) { if (c >= 'a' && c <= 'z') d[i] = (char)(c - 32); }
+            else          { if (c >= 'A' && c <= 'Z') d[i] = (char)(c + 32); }
+        }
+        return out;
+    }
+    /* A mapped character can take more or fewer bytes than the original. */
+    StrBuf b = {NULL, 0, 0};
+    int64_t n = s->length;
+    for (int64_t i = 0; i < n; i++) {
+        out->buf.str.offsets[i] = b.len;
+        if (!vec_array_is_valid(s, i)) continue;
+        const unsigned char *p = (const unsigned char *)s->buf.str.data +
+                                 s->buf.str.offsets[i];
+        const unsigned char *end = (const unsigned char *)s->buf.str.data +
+                                   s->buf.str.offsets[i + 1];
+        while (p < end) {
+            uint32_t cp;
+            int len = vec_utf8_decode(p, end, &cp);
+            uint32_t m = (cp >= VEC_UTF8_INVALID) ? cp
+                       : to_upper ? vec_uc_toupper(cp) : vec_uc_tolower(cp);
+            if (m == cp) {
+                strbuf_put(&b, (const char *)p, len);
+            } else {
+                unsigned char enc[4];
+                strbuf_put(&b, (const char *)enc, vec_utf8_encode(m, enc));
             }
-            j += 2;
-        } else { dst[w++] = rep[j++]; }
+            p += len;
+        }
     }
-    return w;
-}
-
-/* Compute expanded replacement length for backreferences. */
-static inline int64_t backref_len(const char *rep, int64_t rlen,
-                                   const regmatch_t *matches, int max_groups) {
-    int64_t len = 0;
-    for (int64_t j = 0; j < rlen; ) {
-        if (rep[j] == '\\' && j + 1 < rlen && rep[j+1] >= '1' && rep[j+1] <= '9') {
-            int gi = rep[j+1] - '0';
-            if (gi < max_groups && matches[gi].rm_so >= 0)
-                len += matches[gi].rm_eo - matches[gi].rm_so;
-            j += 2;
-        } else { len++; j++; }
-    }
-    return len;
+    string_out_finish(out, &b, n);
+    return out;
 }
 
 /* Thin wrappers around shared implementations in string_distance.h,
@@ -116,8 +217,9 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
                 vec_array_set_null(out, i);
             } else {
                 vec_array_set_valid(out, i);
-                out->buf.i64[i] = s->buf.str.offsets[i + 1] -
-                                   s->buf.str.offsets[i];
+                int64_t so = s->buf.str.offsets[i];
+                out->buf.i64[i] = vec_utf8_count(
+                    s->buf.str.data + so, s->buf.str.offsets[i + 1] - so);
             }
         }
         vec_array_free(s); free(s);
@@ -131,36 +233,12 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
             vectra_error("substr: first argument must be string");
         int64_t n = s->length;
 
-        /* First pass: compute total output length */
-        int64_t total_len = 0;
+        /* Positions count characters and are 1-based, both ends included;
+           a start below 1 reads from the first character. */
+        VecArray *out = string_out_alloc(n);
+        StrBuf b = {NULL, 0, 0};
         for (int64_t i = 0; i < n; i++) {
-            if (!vec_array_is_valid(s, i) ||
-                !vec_array_is_valid(start_a, i) ||
-                !vec_array_is_valid(stop_a, i))
-                continue;
-            int64_t slen = s->buf.str.offsets[i + 1] - s->buf.str.offsets[i];
-            int64_t st = (start_a->type == VEC_DOUBLE)
-                         ? vec_d2i_saturate(start_a->buf.dbl[i])
-                         : start_a->buf.i64[i];
-            int64_t sp = (stop_a->type == VEC_DOUBLE)
-                         ? vec_d2i_saturate(stop_a->buf.dbl[i])
-                         : stop_a->buf.i64[i];
-            /* R is 1-based. Clamp before subtracting: a saturated st == INT64_MIN
-               would overflow (UB) on st - 1. Any start <= 1 clamps to 0 anyway. */
-            if (st > 0) st = st - 1; else st = 0;
-            if (sp > slen) sp = slen;
-            if (sp > st) total_len += sp - st;
-        }
-
-        VecArray *out = (VecArray *)malloc(sizeof(VecArray));
-        *out = vec_array_alloc(VEC_STRING, n);
-        free(out->buf.str.data);  /* free 1-byte from vec_array_alloc */
-        out->buf.str.data = (char *)malloc((size_t)(total_len > 0 ? total_len : 1));
-        out->buf.str.data_len = total_len;
-
-        int64_t offset = 0;
-        for (int64_t i = 0; i < n; i++) {
-            out->buf.str.offsets[i] = offset;
+            out->buf.str.offsets[i] = b.len;
             if (!vec_array_is_valid(s, i) ||
                 !vec_array_is_valid(start_a, i) ||
                 !vec_array_is_valid(stop_a, i)) {
@@ -168,24 +246,25 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
                 continue;
             }
             vec_array_set_valid(out, i);
-            int64_t so = s->buf.str.offsets[i];
-            int64_t slen = s->buf.str.offsets[i + 1] - so;
             int64_t st = (start_a->type == VEC_DOUBLE)
                          ? vec_d2i_saturate(start_a->buf.dbl[i])
                          : start_a->buf.i64[i];
             int64_t sp = (stop_a->type == VEC_DOUBLE)
                          ? vec_d2i_saturate(stop_a->buf.dbl[i])
                          : stop_a->buf.i64[i];
-            if (st > 0) st = st - 1; else st = 0;  /* clamp before -1 (avoid INT64_MIN UB) */
-            if (sp > slen) sp = slen;
-            int64_t sub_len = (sp > st) ? sp - st : 0;
-            if (sub_len > 0) {
-                memcpy(out->buf.str.data + offset,
-                       s->buf.str.data + so + st, (size_t)sub_len);
-                offset += sub_len;
-            }
+            int64_t skip = (st > 0) ? st - 1 : 0;
+            if (sp <= skip) continue;
+            int64_t take = sp - skip;
+            const unsigned char *p = (const unsigned char *)s->buf.str.data +
+                                     s->buf.str.offsets[i];
+            const unsigned char *end = (const unsigned char *)s->buf.str.data +
+                                       s->buf.str.offsets[i + 1];
+            while (skip > 0 && p < end) { p += vec_utf8_char_len(p, end); skip--; }
+            const unsigned char *q = p;
+            while (take > 0 && q < end) { q += vec_utf8_char_len(q, end); take--; }
+            strbuf_put(&b, (const char *)p, q - p);
         }
-        out->buf.str.offsets[n] = offset;
+        string_out_finish(out, &b, n);
 
         vec_array_free(s); free(s);
         vec_array_free(start_a); free(start_a);
@@ -196,104 +275,65 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
         VecArray *s = vec_expr_eval(expr->operand, batch);
         if (s->type != VEC_STRING)
             vectra_error("grepl: argument must be string");
-        const char *pattern = expr->lit_str;
-        int64_t pat_len = (int64_t)strlen(pattern);
         int64_t n = s->length;
 
         VecArray *out = (VecArray *)malloc(sizeof(VecArray));
         *out = vec_array_alloc(VEC_BOOL, n);
 
-        int re_flags = REG_EXTENDED | REG_NOSUB;
-        if (expr->ignore_case) re_flags |= REG_ICASE;
-        if (!expr->fixed) {
-            /* Regex mode — parallel with per-thread compiled regex */
-            regex_t re_check;
-            if (regcomp(&re_check, pattern, re_flags) != 0)
-                vectra_error("grepl: invalid regex pattern: %s", pattern);
-            regfree(&re_check);
-            volatile int oom = 0;
-            #ifdef _OPENMP
-            #pragma omp parallel if(n > 1000)
-            #endif
-            {
-                regex_t re_local;
-                regcomp(&re_local, pattern, re_flags);
-                int64_t tl_cap = 256;
-                char *tl_buf = (char *)malloc((size_t)tl_cap);
-                if (!tl_buf) {
-                    #ifdef _OPENMP
-                    #pragma omp atomic write
-                    #endif
-                    oom = 1;
-                }
+        /* One compiled pattern is shared; each thread searches with its own
+           working memory. */
+        VecRegex *re = regex_compile_or_error("grepl", expr->lit_str,
+                                              expr->fixed, expr->ignore_case);
+        /* 1: no working memory for a thread; 2: a search outgrew its own. */
+        volatile int failed = 0;
+        #ifdef _OPENMP
+        #pragma omp parallel if(n > 1000)
+        #endif
+        {
+            VecRegexScratch *sc = vec_regex_scratch_new(re);
+            if (!sc) {
                 #ifdef _OPENMP
-                #pragma omp for schedule(dynamic, 64)
+                #pragma omp atomic write
                 #endif
-                for (int64_t i = 0; i < n; i++) {
-                    if (oom) continue;
-                    if (!vec_array_is_valid(s, i)) { vec_array_set_null(out, i); continue; }
-                    vec_array_set_valid(out, i);
-                    int64_t so = s->buf.str.offsets[i];
-                    int64_t slen = s->buf.str.offsets[i + 1] - so;
-                    if (slen + 1 > tl_cap) {
-                        char *nb = (char *)realloc(tl_buf, (size_t)(slen + 1));
-                        if (!nb) {
-                            #ifdef _OPENMP
-                            #pragma omp atomic write
-                            #endif
-                            oom = 1;
-                            continue;
-                        }
-                        tl_buf = nb;
-                        tl_cap = slen + 1;
-                    }
-                    memcpy(tl_buf, s->buf.str.data + so, (size_t)slen);
-                    tl_buf[slen] = '\0';
-                    out->buf.bln[i] = (uint8_t)(regexec(&re_local, tl_buf, 0, NULL, 0) == 0);
-                }
-                free(tl_buf);
-                regfree(&re_local);
+                failed = 1;
             }
-            if (oom) vectra_error("grepl: alloc failed");
-        } else {
-            /* Fixed substring match */
+            #ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 64)
+            #endif
             for (int64_t i = 0; i < n; i++) {
+                if (!sc || failed) continue;
                 if (!vec_array_is_valid(s, i)) { vec_array_set_null(out, i); continue; }
                 vec_array_set_valid(out, i);
                 int64_t so = s->buf.str.offsets[i];
-                int64_t slen = s->buf.str.offsets[i + 1] - so;
-                int found = 0;
-                if (pat_len <= slen) {
-                    for (int64_t j = 0; j <= slen - pat_len; j++) {
-                        const char *hay = s->buf.str.data + so + j;
-                        int eq = expr->ignore_case
-                                     ? (mem_ci_eq(hay, pattern, (size_t)pat_len))
-                                     : (memcmp(hay, pattern, (size_t)pat_len) == 0);
-                        if (eq) { found = 1; break; }
-                    }
+                int found = vec_regex_search(re, sc, s->buf.str.data + so,
+                                             s->buf.str.offsets[i + 1] - so,
+                                             0, NULL, 0);
+                if (found < 0) {
+                    #ifdef _OPENMP
+                    #pragma omp atomic write
+                    #endif
+                    failed = 2;
+                    continue;
                 }
                 out->buf.bln[i] = (uint8_t)found;
             }
+            vec_regex_scratch_free(sc);
         }
+        vec_regex_free(re);
+        if (failed == 2)
+            vectra_error("grepl: the pattern needs too much memory on this input");
+        if (failed) vectra_error("grepl: alloc failed");
 
         vec_array_free(s); free(s);
         return out;
     }
-    case EXPR_TOLOWER: {
-        VecArray *s = vec_expr_eval(expr->operand, batch);
-        if (s->type != VEC_STRING) vectra_error("tolower: argument must be string");
-        VecArray *out = vec_coerce(s, VEC_STRING);
-        for (int64_t i = 0; i < out->buf.str.data_len; i++)
-            out->buf.str.data[i] = (char)tolower((unsigned char)out->buf.str.data[i]);
-        vec_array_free(s); free(s);
-        return out;
-    }
+    case EXPR_TOLOWER:
     case EXPR_TOUPPER: {
         VecArray *s = vec_expr_eval(expr->operand, batch);
-        if (s->type != VEC_STRING) vectra_error("toupper: argument must be string");
-        VecArray *out = vec_coerce(s, VEC_STRING);
-        for (int64_t i = 0; i < out->buf.str.data_len; i++)
-            out->buf.str.data[i] = (char)toupper((unsigned char)out->buf.str.data[i]);
+        if (s->type != VEC_STRING)
+            vectra_error("%s: argument must be string",
+                         op == EXPR_TOUPPER ? "toupper" : "tolower");
+        VecArray *out = case_convert(s, op == EXPR_TOUPPER);
         vec_array_free(s); free(s);
         return out;
     }
@@ -541,169 +581,73 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
     case EXPR_SUB: {
         VecArray *s = vec_expr_eval(expr->operand, batch);
         if (s->type != VEC_STRING) vectra_error("gsub/sub: argument must be string");
+        const char *fn = (op == EXPR_SUB) ? "sub" : "gsub";
         const char *pat = expr->gsub_pattern;
         const char *rep = expr->gsub_replacement;
         int64_t rlen = (int64_t)strlen(rep);
         int64_t n = s->length;
         int only_first = (op == EXPR_SUB);
 
-        if (!expr->fixed) {
-            /* Regex mode: compile regex, two-pass replacement with backreference support */
-            #define MAX_GROUPS 10
-            regex_t re;
-            int re_flags = REG_EXTENDED;
-            if (expr->ignore_case) re_flags |= REG_ICASE;
-            if (regcomp(&re, pat, re_flags) != 0)
-                vectra_error("gsub/sub: invalid regex: %s", pat);
-
-            /* Pass 1: compute output lengths (reusable buffer) */
-            int64_t *out_lens = (int64_t *)malloc((size_t)n * sizeof(int64_t));
-            int64_t total = 0;
-            int64_t tb_cap = 256;
-            char *tb = (char *)malloc((size_t)tb_cap);
-            for (int64_t i = 0; i < n; i++) {
-                out_lens[i] = 0;
-                if (!vec_array_is_valid(s, i)) continue;
-                int64_t so = s->buf.str.offsets[i];
-                int64_t slen = s->buf.str.offsets[i+1] - so;
-                if (slen + 1 > tb_cap) { tb_cap = slen + 1; tb = (char *)realloc(tb, (size_t)tb_cap); }
-                memcpy(tb, s->buf.str.data + so, (size_t)slen);
-                tb[slen] = '\0';
-                regmatch_t matches[MAX_GROUPS];
-                const char *cursor = tb;
-                int64_t olen = 0;
-                int replaced = 0;
-                while (regexec(&re, cursor, MAX_GROUPS, matches, 0) == 0 && matches[0].rm_so != matches[0].rm_eo) {
-                    int64_t exp_len = backref_len(rep, rlen, matches, MAX_GROUPS);
-                    olen += matches[0].rm_so + exp_len;
-                    cursor += matches[0].rm_eo;
-                    replaced = 1;
-                    if (only_first) { olen += (int64_t)strlen(cursor); break; }
-                }
-                if (!only_first || !replaced) olen += (int64_t)strlen(cursor);
-                if (!replaced) olen = slen;
-                out_lens[i] = olen;
-                total += olen;
-            }
-            free(tb);
-            VecArray *out = (VecArray *)malloc(sizeof(VecArray));
-            *out = vec_array_alloc(VEC_STRING, n);
-            free(out->buf.str.data);
-            out->buf.str.data = (char *)malloc((size_t)(total > 0 ? total : 1));
-            out->buf.str.data_len = total;
-            /* Pass 2: fill with backreference expansion (reusable buffer) */
-            int64_t off = 0;
-            tb_cap = 256;
-            tb = (char *)malloc((size_t)tb_cap);
-            for (int64_t i = 0; i < n; i++) {
-                out->buf.str.offsets[i] = off;
-                if (!vec_array_is_valid(s, i)) { vec_array_set_null(out, i); continue; }
-                vec_array_set_valid(out, i);
-                int64_t so = s->buf.str.offsets[i];
-                int64_t slen = s->buf.str.offsets[i+1] - so;
-                if (slen + 1 > tb_cap) { tb_cap = slen + 1; tb = (char *)realloc(tb, (size_t)tb_cap); }
-                memcpy(tb, s->buf.str.data + so, (size_t)slen);
-                tb[slen] = '\0';
-                regmatch_t matches[MAX_GROUPS];
-                const char *cursor = tb;
-                int replaced = 0;
-                while (regexec(&re, cursor, MAX_GROUPS, matches, 0) == 0 && matches[0].rm_so != matches[0].rm_eo) {
-                    if (matches[0].rm_so > 0) { memcpy(out->buf.str.data + off, cursor, (size_t)matches[0].rm_so); off += matches[0].rm_so; }
-                    off += backref_write(out->buf.str.data + off, rep, rlen, matches, MAX_GROUPS, cursor);
-                    cursor += matches[0].rm_eo;
-                    replaced = 1;
-                    if (only_first) {
-                        int64_t rem = (int64_t)strlen(cursor);
-                        if (rem > 0) { memcpy(out->buf.str.data + off, cursor, (size_t)rem); off += rem; }
-                        cursor += rem;
-                        break;
-                    }
-                }
-                if (!only_first || !replaced) {
-                    int64_t rem = (int64_t)strlen(cursor);
-                    if (rem > 0) { memcpy(out->buf.str.data + off, cursor, (size_t)rem); off += rem; }
-                }
-            }
-            free(tb);
-            out->buf.str.offsets[n] = off;
-            free(out_lens);
-            regfree(&re);
-            #undef MAX_GROUPS
+        /* An empty fixed pattern names nothing to replace. */
+        if (expr->fixed && pat[0] == '\0') {
+            VecArray *same = vec_coerce(s, VEC_STRING);
             vec_array_free(s); free(s);
-            return out;
+            return same;
         }
 
-        /* Fixed string replacement (original code) */
-        int64_t plen = (int64_t)strlen(pat);
-        int64_t total = 0;
+        VecRegex *re = regex_compile_or_error(fn, pat, expr->fixed,
+                                              expr->ignore_case);
+        VecRegexScratch *sc = regex_scratch_or_error(re, fn);
+        /* A fixed replacement is taken as it stands; otherwise it may refer
+           to groups, and the search reports as many as it names. */
+        int ncap = 1 + (expr->fixed ? 0 : replacement_max_group(rep, rlen));
+        int64_t caps[2 * VEC_RE_MAX_GROUPS];
+
+        VecArray *out = string_out_alloc(n);
+        StrBuf b = {NULL, 0, 0};
+        int found = 0;
         for (int64_t i = 0; i < n; i++) {
-            if (!vec_array_is_valid(s, i)) continue;
-            int64_t so = s->buf.str.offsets[i];
-            int64_t slen = s->buf.str.offsets[i+1] - so;
-            if (plen == 0) { total += slen; continue; }
-            int64_t out_len = 0, j = 0;
-            int replaced = 0;
-            while (j <= slen - plen) {
-                const char *hay = s->buf.str.data + so + j;
-                int eq = expr->ignore_case ? mem_ci_eq(hay, pat, (size_t)plen)
-                                           : (memcmp(hay, pat, (size_t)plen) == 0);
-                if (eq && !(only_first && replaced)) {
-                    out_len += rlen;
-                    j += plen;
-                    replaced = 1;
-                    if (only_first) { out_len += slen - j; break; }
-                } else { out_len++; j++; }
-            }
-            if (!only_first || !replaced) out_len += slen - j;
-            total += out_len;
-        }
-        VecArray *out = (VecArray *)malloc(sizeof(VecArray));
-        *out = vec_array_alloc(VEC_STRING, n);
-        free(out->buf.str.data);
-        out->buf.str.data = (char *)malloc((size_t)(total > 0 ? total : 1));
-        out->buf.str.data_len = total;
-        int64_t off = 0;
-        for (int64_t i = 0; i < n; i++) {
-            out->buf.str.offsets[i] = off;
+            out->buf.str.offsets[i] = b.len;
             if (!vec_array_is_valid(s, i)) { vec_array_set_null(out, i); continue; }
             vec_array_set_valid(out, i);
-            int64_t so = s->buf.str.offsets[i];
-            int64_t slen = s->buf.str.offsets[i+1] - so;
-            if (plen == 0) {
-                if (slen > 0) memcpy(out->buf.str.data + off, s->buf.str.data + so, (size_t)slen);
-                off += slen;
-                continue;
-            }
-            int64_t j = 0;
-            int replaced = 0;
-            while (j <= slen - plen) {
-                const char *hay = s->buf.str.data + so + j;
-                int eq = expr->ignore_case ? mem_ci_eq(hay, pat, (size_t)plen)
-                                           : (memcmp(hay, pat, (size_t)plen) == 0);
-                if (eq && !(only_first && replaced)) {
-                    if (rlen > 0) memcpy(out->buf.str.data + off, rep, (size_t)rlen);
-                    off += rlen;
-                    j += plen;
-                    replaced = 1;
-                    if (only_first) {
-                        int64_t rem = slen - j;
-                        if (rem > 0) memcpy(out->buf.str.data + off, s->buf.str.data + so + j, (size_t)rem);
-                        off += rem;
-                        j = slen;
-                        break;
-                    }
-                } else {
-                    out->buf.str.data[off++] = s->buf.str.data[so + j];
-                    j++;
+            const char *p = s->buf.str.data + s->buf.str.offsets[i];
+            int64_t slen = s->buf.str.offsets[i + 1] - s->buf.str.offsets[i];
+
+            /* Each match is replaced, and the search resumes behind it. An
+               empty match is followed by one character copied through, so
+               the search moves on; an empty match that sits right behind
+               the previous match is not replaced a second time. This is
+               base R's gsub(): gsub("b*", "-", "abc") is "-a-c-". */
+            int64_t pos = 0, last_end = -1;
+            while ((found = vec_regex_search(re, sc, p, slen, pos,
+                                             caps, ncap)) == 1) {
+                int64_t so = caps[0], eo = caps[1];
+                strbuf_put(&b, p + pos, so - pos);
+                if (eo > last_end) {
+                    if (expr->fixed) strbuf_put(&b, rep, rlen);
+                    else replacement_put(&b, rep, rlen, p, caps, ncap);
+                    last_end = eo;
+                }
+                pos = eo;
+                if (pos >= slen || only_first) break;
+                if (eo == so) {
+                    int clen = vec_utf8_char_len(
+                        (const unsigned char *)p + pos,
+                        (const unsigned char *)p + slen);
+                    strbuf_put(&b, p + pos, clen);
+                    pos += clen;
                 }
             }
-            if (j < slen) {
-                int64_t rem = slen - j;
-                memcpy(out->buf.str.data + off, s->buf.str.data + so + j, (size_t)rem);
-                off += rem;
-            }
+            if (found < 0) break;
+            strbuf_put(&b, p + pos, slen - pos);
         }
-        out->buf.str.offsets[n] = off;
+        vec_regex_scratch_free(sc);
+        vec_regex_free(re);
+        if (found < 0) {
+            free(b.data);
+            vectra_error("%s: the pattern needs too much memory on this input", fn);
+        }
+        string_out_finish(out, &b, n);
         vec_array_free(s); free(s);
         return out;
     }
@@ -942,66 +886,37 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
     case EXPR_STR_EXTRACT: {
         VecArray *s = vec_expr_eval(expr->operand, batch);
         if (s->type != VEC_STRING) vectra_error("str_extract: argument must be string");
-        const char *pattern = expr->lit_str;
         int64_t n = s->length;
-        regex_t re;
-        if (regcomp(&re, pattern, REG_EXTENDED) != 0)
-            vectra_error("str_extract: invalid regex: %s", pattern);
-        int has_groups = (re.re_nsub > 0);
-        int nmatch = has_groups ? 2 : 1;
-        regmatch_t *matches = (regmatch_t *)malloc((size_t)nmatch * sizeof(regmatch_t));
-        /* Pass 1: compute output lengths (reusable buffer) */
-        int64_t total = 0;
-        int64_t *out_lens = (int64_t *)malloc((size_t)n * sizeof(int64_t));
-        int64_t tb_cap = 256;
-        char *tb = (char *)malloc((size_t)tb_cap);
+        VecRegex *re = regex_compile_or_error("str_extract", expr->lit_str, 0, 0);
+        VecRegexScratch *sc = regex_scratch_or_error(re, "str_extract");
+        /* The first group when the pattern has one, the whole match
+           otherwise. */
+        int g = (vec_regex_n_groups(re) > 0) ? 1 : 0;
+        int64_t caps[4];
+
+        VecArray *out = string_out_alloc(n);
+        StrBuf b = {NULL, 0, 0};
+        int found = 0;
         for (int64_t i = 0; i < n; i++) {
-            out_lens[i] = -1;
+            out->buf.str.offsets[i] = b.len;
+            vec_array_set_null(out, i);
             if (!vec_array_is_valid(s, i)) continue;
-            int64_t so = s->buf.str.offsets[i];
-            int64_t slen = s->buf.str.offsets[i+1] - so;
-            if (slen + 1 > tb_cap) { tb_cap = slen + 1; tb = (char *)realloc(tb, (size_t)tb_cap); }
-            memcpy(tb, s->buf.str.data + so, (size_t)slen);
-            tb[slen] = '\0';
-            if (regexec(&re, tb, (size_t)nmatch, matches, 0) == 0) {
-                int mi = has_groups ? 1 : 0;
-                if (matches[mi].rm_so >= 0) {
-                    out_lens[i] = matches[mi].rm_eo - matches[mi].rm_so;
-                    total += out_lens[i];
-                }
+            const char *p = s->buf.str.data + s->buf.str.offsets[i];
+            int64_t slen = s->buf.str.offsets[i + 1] - s->buf.str.offsets[i];
+            found = vec_regex_search(re, sc, p, slen, 0, caps, g + 1);
+            if (found < 0) break;
+            if (found && caps[2 * g] >= 0) {
+                vec_array_set_valid(out, i);
+                strbuf_put(&b, p + caps[2 * g], caps[2 * g + 1] - caps[2 * g]);
             }
         }
-        free(tb);
-        VecArray *out = (VecArray *)malloc(sizeof(VecArray));
-        *out = vec_array_alloc(VEC_STRING, n);
-        free(out->buf.str.data);
-        out->buf.str.data = (char *)malloc((size_t)(total > 0 ? total : 1));
-        out->buf.str.data_len = total;
-        /* Pass 2: fill (reusable buffer) */
-        int64_t off = 0;
-        tb_cap = 256;
-        tb = (char *)malloc((size_t)tb_cap);
-        for (int64_t i = 0; i < n; i++) {
-            out->buf.str.offsets[i] = off;
-            if (!vec_array_is_valid(s, i) || out_lens[i] < 0) {
-                vec_array_set_null(out, i); continue;
-            }
-            vec_array_set_valid(out, i);
-            int64_t so = s->buf.str.offsets[i];
-            int64_t slen = s->buf.str.offsets[i+1] - so;
-            if (slen + 1 > tb_cap) { tb_cap = slen + 1; tb = (char *)realloc(tb, (size_t)tb_cap); }
-            memcpy(tb, s->buf.str.data + so, (size_t)slen);
-            tb[slen] = '\0';
-            regexec(&re, tb, (size_t)nmatch, matches, 0);
-            int mi = has_groups ? 1 : 0;
-            int64_t mlen = matches[mi].rm_eo - matches[mi].rm_so;
-            if (mlen > 0) memcpy(out->buf.str.data + off, tb + matches[mi].rm_so, (size_t)mlen);
-            off += mlen;
+        vec_regex_scratch_free(sc);
+        vec_regex_free(re);
+        if (found < 0) {
+            free(b.data);
+            vectra_error("str_extract: the pattern needs too much memory on this input");
         }
-        free(tb);
-        out->buf.str.offsets[n] = off;
-        free(out_lens); free(matches);
-        regfree(&re);
+        string_out_finish(out, &b, n);
         vec_array_free(s); free(s);
         return out;
     }
