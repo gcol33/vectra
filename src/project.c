@@ -324,6 +324,20 @@ ProjectNode *project_node_create(VecNode *child, int n_entries,
     }
 
     pn->base.output_schema = vec_schema_create(n_entries, names, types);
+    /* A column carried through unchanged, under its own name or a new one,
+       keeps its annotation; a computed column has none. */
+    for (int i = 0; i < n_entries; i++) {
+        const char *src_name = NULL;
+        if (!entries[i].expr)
+            src_name = entries[i].output_name;
+        else if (entries[i].expr->kind == EXPR_COL_REF)
+            src_name = entries[i].expr->col_name;
+        if (!src_name) continue;
+        int idx = vec_schema_find_col(&child->output_schema, src_name);
+        if (idx >= 0)
+            vec_schema_inherit_annotation(&pn->base.output_schema, i,
+                                          &child->output_schema, idx);
+    }
     free(names);
     free(types);
 

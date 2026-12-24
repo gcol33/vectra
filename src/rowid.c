@@ -71,6 +71,8 @@ RowIdNode *rowid_node_create(VecNode *child, const char *name) {
     names[cs->n_cols] = r->name;
     types[cs->n_cols] = VEC_INT64;
     r->base.output_schema = vec_schema_create(out_n, names, types);
+    for (int i = 0; i < cs->n_cols; i++)
+        vec_schema_inherit_annotation(&r->base.output_schema, i, cs, i);
     free(names);
     free(types);
 

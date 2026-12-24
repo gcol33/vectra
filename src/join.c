@@ -1838,6 +1838,32 @@ static char *join_suffixed(const char *name, const char *suffix) {
     return s;
 }
 
+/* Carry each output column's annotation over from the input column it is
+   read from. A full join writes key values of either side into the left key
+   column, so that column keeps its annotation only when the right key has
+   the same one. */
+static void join_inherit_annotations(const JoinNode *jn, VecSchema *s) {
+    const VecSchema *ls = &jn->left->output_schema;
+    const VecSchema *rs = &jn->right->output_schema;
+    for (int i = 0; i < s->n_cols; i++) {
+        int side, col;
+        join_output_source(jn, i, &side, &col);
+        if (side == 0 && jn->kind == JOIN_FULL) {
+            int same = 1;
+            for (int k = 0; k < jn->n_keys; k++) {
+                if (jn->keys[k].left_col != col) continue;
+                const char *la = ls->col_annotations
+                                     ? ls->col_annotations[col] : NULL;
+                const char *ra = rs->col_annotations
+                    ? rs->col_annotations[jn->keys[k].right_col] : NULL;
+                if (!la || !ra || strcmp(la, ra) != 0) same = 0;
+            }
+            if (!same) continue;
+        }
+        vec_schema_inherit_annotation(s, i, side ? rs : ls, col);
+    }
+}
+
 /* Output schema as the verb names it: the left columns, then the emitted right
    columns. A right name that also names a left column takes suffix_y, and that
    left column suffix_x. */
@@ -1867,6 +1893,7 @@ static VecSchema join_default_schema(const JoinNode *jn) {
     }
 
     VecSchema s = vec_schema_create(n, names, types);
+    join_inherit_annotations(jn, &s);
     for (int i = 0; i < n; i++) free(names[i]);
     free(names);
     free(types);
@@ -2094,6 +2121,7 @@ void join_binding_apply(JoinNode *jn, JoinBinding *b) {
         types[i] = cs->col_types[col];
     }
     VecSchema s = vec_schema_create(n, names, types);
+    join_inherit_annotations(jn, &s);
     vec_schema_free(&jn->base.output_schema);
     jn->base.output_schema = s;
     free(names);

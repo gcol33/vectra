@@ -1167,6 +1167,24 @@ static GroupAggNode *group_agg_create(VecNode *child, int n_keys,
     }
 
     ga->base.output_schema = vec_schema_create(n_out, out_names, out_types);
+    /* A key column, and an aggregate that returns one of its input's values
+       (min, max, first, last), keeps the input column's annotation. */
+    for (int k = 0; k < n_keys; k++) {
+        int idx = vec_schema_find_col(cs, key_names[k]);
+        if (idx >= 0)
+            vec_schema_inherit_annotation(&ga->base.output_schema, k, cs, idx);
+    }
+    for (int a = 0; a < n_aggs; a++) {
+        AggKind ak = agg_specs[a].kind;
+        if (ak != AGG_MIN && ak != AGG_MAX && ak != AGG_FIRST && ak != AGG_LAST)
+            continue;
+        if (!agg_specs[a].input_col) continue;
+        int ci = vec_schema_find_col(cs, agg_specs[a].input_col);
+        if (ci >= 0 &&
+            ga->base.output_schema.col_types[n_keys + a] == cs->col_types[ci])
+            vec_schema_inherit_annotation(&ga->base.output_schema, n_keys + a,
+                                          cs, ci);
+    }
     free(out_names);
     free(out_types);
 

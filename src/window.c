@@ -2147,6 +2147,8 @@ VecNode *window_node_create(VecNode *child,
         types[cs->n_cols + w] = win_out_type(win_specs[w].kind, it);
     }
     wn->base.output_schema = vec_schema_create(out_n, names, types);
+    for (int i = 0; i < cs->n_cols; i++)
+        vec_schema_inherit_annotation(&wn->base.output_schema, i, cs, i);
     free(names);
     free(types);
 

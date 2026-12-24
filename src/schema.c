@@ -55,6 +55,15 @@ static void schema_copy_annotation(char **dst, int i,
     memcpy(dst[i], src_annotations[src_i], len);
 }
 
+void vec_schema_inherit_annotation(VecSchema *dst, int dst_i,
+                                   const VecSchema *src, int src_i) {
+    if (!dst->col_annotations) return;
+    free(dst->col_annotations[dst_i]);
+    dst->col_annotations[dst_i] = NULL;
+    schema_copy_annotation(dst->col_annotations, dst_i,
+                           src->col_annotations, src_i);
+}
+
 VecSchema vec_schema_copy(const VecSchema *src) {
     VecSchema s = vec_schema_create(src->n_cols, src->col_names, src->col_types);
     for (int i = 0; i < src->n_cols; i++)

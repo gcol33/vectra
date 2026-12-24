@@ -15,6 +15,12 @@ void vec_schema_free(VecSchema *schema);
 /* Deep copy a schema */
 VecSchema vec_schema_copy(const VecSchema *src);
 
+/* Give dst's column dst_i the annotation of src's column src_i (the R class
+   a column is restored to on collect), replacing the one it had. A column
+   that passes through a node unchanged keeps its class this way. */
+void vec_schema_inherit_annotation(VecSchema *dst, int dst_i,
+                                   const VecSchema *src, int src_i);
+
 /* Find column index by name, returns -1 if not found */
 int vec_schema_find_col(const VecSchema *schema, const char *name);
 

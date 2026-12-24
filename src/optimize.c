@@ -78,6 +78,12 @@ static void prune_scan(ScanNode *sn, const uint8_t *parent_needed,
         }
         sn->base.output_schema = vec_schema_create(new_selected,
                                                      sel_names, sel_types);
+        j = 0;
+        for (int f = 0; f < n_file_cols; f++) {
+            if (new_mask[f])
+                vec_schema_inherit_annotation(&sn->base.output_schema, j++,
+                                              file_schema, f);
+        }
         free(sel_names);
         free(sel_types);
     } else {
@@ -137,6 +143,9 @@ static void project_drop_unneeded(ProjectNode *pn, const uint8_t *parent_needed,
         }
     }
     VecSchema schema = vec_schema_create(n_keep, out_names, out_types);
+    j = 0;
+    for (int i = 0; i < n; i++)
+        if (keep[i]) vec_schema_inherit_annotation(&schema, j++, old, i);
     vec_schema_free(&pn->base.output_schema);
     pn->base.output_schema = schema;
     free(pn->entries);
@@ -369,6 +378,11 @@ static void propagate_cols(VecNode *node, const uint8_t *parent_needed,
                 out_types[new_cs->n_cols + w] = old_out->col_types[idx];
             }
             VecSchema new_schema = vec_schema_create(new_out, out_names, out_types);
+            for (int i = 0; i < new_cs->n_cols; i++)
+                vec_schema_inherit_annotation(&new_schema, i, new_cs, i);
+            for (int w = 0; w < wn->n_wins; w++)
+                vec_schema_inherit_annotation(&new_schema, new_cs->n_cols + w,
+                                              old_out, cn + w);
             vec_schema_free(&wn->base.output_schema);
             wn->base.output_schema = new_schema;
             free(out_names);

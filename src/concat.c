@@ -106,9 +106,25 @@ void concat_bind_schema(ConcatNode *cn) {
         n++;
     }
     VecSchema s = vec_schema_create(n, names, types);
-    for (int c = 0; c < n; c++)
-        if (first->col_annotations && first->col_annotations[src[c]])
-            s.col_annotations[c] = vec_strdup(first->col_annotations[src[c]]);
+    for (int c = 0; c < n; c++) {
+        const char *ann = first->col_annotations
+                              ? first->col_annotations[src[c]] : NULL;
+        if (!ann) continue;
+        /* A factor annotation lists the levels its column's values are drawn
+           from. It holds for the combined column only when every input has
+           the same levels; otherwise the column stays a string column. */
+        int holds = 1;
+        if (strncmp(ann, "factor", 6) == 0) {
+            for (int i = 1; i < cn->n_children && holds; i++) {
+                const VecSchema *cs = &cn->children[i]->output_schema;
+                int j = vec_schema_find_col(cs, first->col_names[src[c]]);
+                const char *other = (j >= 0 && cs->col_annotations)
+                                        ? cs->col_annotations[j] : NULL;
+                if (!other || strcmp(other, ann) != 0) holds = 0;
+            }
+        }
+        if (holds) s.col_annotations[c] = vec_strdup(ann);
+    }
     free(names);
     free(types);
     free(src);

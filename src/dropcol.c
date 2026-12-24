@@ -57,6 +57,11 @@ DropColNode *dropcol_node_create(VecNode *child, int drop_idx) {
         j++;
     }
     d->base.output_schema = vec_schema_create(out_n, names, types);
+    j = 0;
+    for (int i = 0; i < cs->n_cols; i++) {
+        if (i == drop_idx) continue;
+        vec_schema_inherit_annotation(&d->base.output_schema, j++, cs, i);
+    }
     free(names);
     free(types);
 

@@ -1066,6 +1066,12 @@ ScanNode *scan_node_create(const char *path, int *col_indices, int n_selected) {
             }
         }
         sn->base.output_schema = vec_schema_create(n_selected, sel_names, sel_types);
+        j = 0;
+        for (int i = 0; i < n_cols; i++) {
+            if (sn->col_mask[i])
+                vec_schema_inherit_annotation(&sn->base.output_schema, j++,
+                                              file_schema, i);
+        }
         free(sel_names);
         free(sel_types);
     }
