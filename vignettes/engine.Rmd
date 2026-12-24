@@ -160,8 +160,9 @@ Available inside `mutate()`:
 
 | Function | Description |
 |:---------|:------------|
-| `row_number()` | Sequential row number (respects groups) |
-| `rank(col)` | Min rank with gaps for ties (like `dplyr::min_rank()`) |
+| `row_number()`, `row_number(col)` | Sequential row number (respects groups), or the position in the order of `col` |
+| `min_rank(col)` | Min rank with gaps for ties; a missing value has the rank `NA` |
+| `rank(col)` | The same for the values; missing values are ranked behind them, as in base R |
 | `dense_rank(col)` | Consecutive rank without gaps |
 | `lag(col, n, default)` | Previous value |
 | `lead(col, n, default)` | Next value |
@@ -172,6 +173,8 @@ Available inside `mutate()`:
 | `ntile(n)` | Divide rows into n roughly equal buckets |
 | `percent_rank(col)` | Relative rank scaled to [0, 1] |
 | `cume_dist(col)` | Cumulative distribution (proportion of values <= current) |
+
+A ranking function takes `desc(col)` to rank from the largest value down.
 
 Window functions respect `group_by()` partitions. A grouped window sorts its
 input by the group keys through the external sort and then processes one group

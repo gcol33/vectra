@@ -356,6 +356,14 @@ static WinKind parse_win_kind(const char *s) {
     return WIN_LAG; /* unreachable */
 }
 
+static WinNaMode parse_win_na(const char *s) {
+    if (!s || strcmp(s, "keep") == 0) return WIN_NA_KEEP;
+    if (strcmp(s, "last") == 0) return WIN_NA_LAST;
+    if (strcmp(s, "tied") == 0) return WIN_NA_TIED;
+    vectra_error("unknown treatment of missing values: %s", s);
+    return WIN_NA_KEEP; /* unreachable */
+}
+
 SEXP C_window_node(SEXP node_xptr, SEXP key_names_sexp, SEXP win_specs_sexp) {
     VecNode *child = unwrap_node(node_xptr);
     R_ClearExternalPtr(node_xptr);
@@ -401,6 +409,7 @@ SEXP C_window_node(SEXP node_xptr, SEXP key_names_sexp, SEXP win_specs_sexp) {
         }
         specs[w].desc = (desc_sexp != R_NilValue && !Rf_isNull(desc_sexp))
                         ? Rf_asLogical(desc_sexp) : 0;
+        specs[w].na_mode = parse_win_na(list_get_string(spec, "na"));
     }
 
     VecNode *top = window_node_create(child, n_keys, key_names, n_wins, specs,

@@ -40,6 +40,26 @@ is_window_call <- function(expr) {
     list(col = as.character(a), desc = FALSE)
 }
 
+# Spec of a ranking of the rows by `order`, a column that may be wrapped in
+# desc(). `na` says what a missing value gets: "keep" gives a missing rank and
+# ranks the other rows as if it were absent (dplyr), "last" distinct ranks
+# behind all values (base::rank), "tied" one shared rank behind all values.
+.rank_spec <- function(output_name, kind, order, na = "keep") {
+  pa <- .parse_order_arg(order)
+  list(name = output_name, kind = kind, col = pa$col, offset = 1L,
+       default = NULL, desc = pa$desc, na = na)
+}
+
+# How a rank() call treats missing values, from its `na.last` argument.
+.rank_na <- function(args) {
+  if (!"na.last" %in% names(args)) return("last")
+  nl <- eval(args[["na.last"]])
+  if (isTRUE(nl)) "last"
+  else if (identical(nl, "keep")) "keep"
+  else stop(sprintf("rank(na.last = %s) is not supported; use TRUE or \"keep\".",
+                    deparse1(nl)))
+}
+
 # Parse a window function call into a spec list for C
 parse_window_spec <- function(expr, output_name) {
   fn <- as.character(expr[[1]])
@@ -47,34 +67,28 @@ parse_window_spec <- function(expr, output_name) {
   if (fn == "row_number") {
     # row_number() -> input order; row_number(col) / row_number(desc(col)) ->
     # ordered, deterministic 1..n within each partition.
-    if (length(expr) >= 2) {
-      pa <- .parse_order_arg(expr[[2]])
-      return(list(name = output_name, kind = "row_number", col = pa$col,
-                  offset = 1L, default = NULL, desc = pa$desc))
-    }
+    if (length(expr) >= 2)
+      return(.rank_spec(output_name, "row_number", expr[[2]]))
     return(list(name = output_name, kind = "row_number", col = NULL,
                 offset = 1L, default = NULL, desc = FALSE))
   }
 
-  if (fn == "rank" || fn == "min_rank") {
-    # dplyr's min_rank() is rank with ties.method = "min", which is exactly this
-    # engine's rank window. Bare rank() keeps that "min" default (established
-    # behaviour); base::rank's "average" is available when requested explicitly.
-    pa <- .parse_order_arg(expr[[2]])
+  if (fn == "min_rank")
+    return(.rank_spec(output_name, "rank", expr[[2]]))
+
+  if (fn == "rank") {
+    # Ties share their lowest rank unless base::rank's "average" is requested.
+    # Missing values follow base::rank.
+    args <- as.list(expr)[-1]
     kind <- "rank"
-    if (fn == "rank") {
-      args <- as.list(expr)[-1]
-      an <- names(args)
-      if (!is.null(an) && !is.na(match("ties.method", an))) {
-        tm <- as.character(eval(args[[match("ties.method", an)]]))
-        if (identical(tm, "average"))   kind <- "avg_rank"
-        else if (identical(tm, "min"))  kind <- "rank"
-        else stop(sprintf(paste0("rank(ties.method = \"%s\") is not supported; ",
-                                 "use \"min\" (dplyr min_rank) or \"average\"."), tm))
-      }
+    if ("ties.method" %in% names(args)) {
+      tm <- as.character(eval(args[["ties.method"]]))
+      if (identical(tm, "average")) kind <- "avg_rank"
+      else if (!identical(tm, "min"))
+        stop(sprintf(paste0("rank(ties.method = \"%s\") is not supported; ",
+                            "use \"min\" (dplyr min_rank) or \"average\"."), tm))
     }
-    return(list(name = output_name, kind = kind, col = pa$col,
-                offset = 1L, default = NULL, desc = pa$desc))
+    return(.rank_spec(output_name, kind, expr[[2]], na = .rank_na(args)))
   }
 
   if (fn == "n") {
@@ -85,11 +99,8 @@ parse_window_spec <- function(expr, output_name) {
                 offset = 1L, default = NULL))
   }
 
-  if (fn == "dense_rank") {
-    col <- as.character(expr[[2]])
-    return(list(name = output_name, kind = "dense_rank", col = col,
-                offset = 1L, default = NULL))
-  }
+  if (fn %in% c("dense_rank", "percent_rank", "cume_dist"))
+    return(.rank_spec(output_name, fn, expr[[2]]))
 
   if (fn %in% c("lag", "lead")) {
     # lag(col, n = 1, default = NA)
@@ -156,18 +167,6 @@ parse_window_spec <- function(expr, output_name) {
     n_tiles <- as.integer(eval(expr[[2]]))
     return(list(name = output_name, kind = "ntile", col = NULL,
                 offset = n_tiles, default = NULL))
-  }
-
-  if (fn == "percent_rank") {
-    col <- as.character(expr[[2]])
-    return(list(name = output_name, kind = "percent_rank", col = col,
-                offset = 1L, default = NULL))
-  }
-
-  if (fn == "cume_dist") {
-    col <- as.character(expr[[2]])
-    return(list(name = output_name, kind = "cume_dist", col = col,
-                offset = 1L, default = NULL))
   }
 
   # cumsum, cummean, cummin, cummax: single column argument

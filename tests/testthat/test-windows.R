@@ -362,7 +362,7 @@ test_that("ungrouped cume_dist and ntile stream with correct partition size", {
   expect_equal(r$nt, as.numeric((pos * 4L) %/% n + 1L))
 })
 
-test_that("ungrouped cume_dist treats NA as the largest value", {
+test_that("ungrouped cume_dist leaves missing values out, as dplyr does", {
   set.seed(13)
   n <- 120
   x <- as.numeric(sample(1:8, n, replace = TRUE))
@@ -373,10 +373,7 @@ test_that("ungrouped cume_dist treats NA as the largest value", {
   write_vtr(df, f, batch_size = 16)
 
   r <- tbl(f) |> mutate(cd = cume_dist(x)) |> collect()
-  ref <- vapply(seq_along(x), function(i) {
-    if (is.na(x[i])) return(1.0)          # NAs sort last -> cume_dist 1
-    sum(!is.na(x) & x <= x[i]) / n
-  }, numeric(1))
+  ref <- rank(x, ties.method = "max", na.last = "keep") / sum(!is.na(x))
   expect_equal(r$cd, ref)
 })
 

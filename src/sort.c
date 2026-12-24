@@ -818,6 +818,19 @@ static void init_merge(SortNode *sn, int fanin) {
     sn->phase = SORT_MERGING;
 }
 
+/* Rows of the batch whose value in column `col` is neither NA nor NaN. */
+static int64_t count_present_rows(const VecBatch *batch, int col) {
+    const VecArray *arr = &batch->columns[col];
+    int64_t n = vec_batch_logical_rows(batch), present = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t r = vec_batch_physical_row(batch, i);
+        if (vec_array_is_valid(arr, r) &&
+            !(arr->type == VEC_DOUBLE && arr->buf.dbl[r] != arr->buf.dbl[r]))
+            present++;
+    }
+    return present;
+}
+
 /* Consume all child batches, generate sorted runs */
 static void consume_input(SortNode *sn) {
     int n_cols = sn->base.output_schema.n_cols;
@@ -830,7 +843,7 @@ static void consume_input(SortNode *sn) {
     for (int c = 0; c < n_cols; c++)
         builders[c] = vec_builder_init(schema->col_types[c]);
 
-    int64_t total_rows = 0;
+    int64_t total_rows = 0, present_rows = 0;
 
     /* Measured decoded width of the spilled data, used to size the merge
        fan-in so the final merge stays within the memory budget. */
@@ -869,6 +882,8 @@ static void consume_input(SortNode *sn) {
         }
 
         total_rows += n_logical;
+        if (sn->count_present)
+            present_rows += count_present_rows(batch, sn->keys[0].col_index);
         if (!batch->sel) {
             for (int c = 0; c < n_cols; c++)
                 vec_builder_append_array(&builders[c], &batch->columns[c]);
@@ -886,6 +901,7 @@ static void consume_input(SortNode *sn) {
     }
 
     sn->total_rows = total_rows;
+    if (sn->count_present) sn->present_rows = present_rows;
 
     int64_t remaining = builders[0].length;
 
@@ -976,6 +992,10 @@ int64_t sort_node_total_rows(const SortNode *sn) {
     return sn->total_rows;
 }
 
+int64_t sort_node_present_rows(const SortNode *sn) {
+    return sn->present_rows;
+}
+
 /* Sorting reorders rows, never adds or drops them. */
 static int64_t sort_static_rows(const VecNode *self) {
     return vec_node_static_rows(((const SortNode *)self)->child);
@@ -1001,6 +1021,7 @@ SortNode *sort_node_create(VecNode *child, int n_keys, SortKey *keys,
     sn->mem_budget = mem_budget;
     sn->mem        = vec_mem_acct(NULL, mem_budget);
     sn->total_rows = -1;
+    sn->present_rows = -1;
 
     if (temp_dir) {
         sn->temp_dir = (char *)malloc(strlen(temp_dir) + 1);

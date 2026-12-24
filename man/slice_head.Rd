@@ -39,7 +39,8 @@ When \code{slice_min()}/\code{slice_max()} follow \code{\link[=group_by]{group_b
 rows are taken within each group and the whole winning row is kept (every
 column, including geometry carried as a string). \code{with_ties = FALSE} returns
 exactly \code{n} rows per group; \code{with_ties = TRUE} keeps rows tied at the nth
-value via min-rank. The \code{n = 1}, \code{with_ties = FALSE} case streams: it holds
+value via min-rank. Rows whose \code{order_by} is missing come last in both verbs,
+so they are returned only when fewer than \code{n} other rows exist. The \code{n = 1}, \code{with_ties = FALSE} case streams: it holds
 only the running winner per group, so memory scales with the number of groups
 (the result size), not the input. Other grouped cases buffer their input.
 }

@@ -26,6 +26,13 @@ typedef enum {
     WIN_ROLL_N
 } WinKind;
 
+/* What a ranking gives a row whose value is missing (NA or NaN). */
+typedef enum {
+    WIN_NA_KEEP,   /* NA; the other rows are ranked as if it were absent */
+    WIN_NA_LAST,   /* distinct ranks behind all values (base rank()) */
+    WIN_NA_TIED    /* one shared rank behind all values */
+} WinNaMode;
+
 typedef struct {
     char      *output_name;
     WinKind    kind;
@@ -33,7 +40,8 @@ typedef struct {
     int        offset;       /* for lag/lead: n positions */
     double     default_val;  /* for lag/lead: fill value */
     int        has_default;
-    int        desc;         /* row_number/rank: descending order when nonzero */
+    int        desc;         /* rankings: descending order when nonzero */
+    WinNaMode  na_mode;      /* row_number/rank/avg_rank: missing values */
     char      *order_col;    /* roll_*: datetime column defining the window */
     double     window;       /* roll_*: trailing window span in seconds */
 } WinSpec;
@@ -70,7 +78,9 @@ typedef struct {
     void     *run_state;   /* WinRunState[n_wins]; internal to window.c */
     int64_t   total_n;     /* partition row count for ntile/percent_rank/
                               cume_dist; -1 until known */
-    void     *count_src;   /* SortNode* to read total_n from, or NULL */
+    int64_t   present_n;   /* rows whose order value is not missing; -1 until
+                              known */
+    void     *count_src;   /* SortNode* to read the counts from, or NULL */
 } WindowNode;
 
 /* Returns the top of a small node pipeline. For grouped windows with a

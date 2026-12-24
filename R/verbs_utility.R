@@ -314,7 +314,8 @@ head.vectra_node <- function(x, n = 6L, ...) {
 #' rows are taken within each group and the whole winning row is kept (every
 #' column, including geometry carried as a string). `with_ties = FALSE` returns
 #' exactly `n` rows per group; `with_ties = TRUE` keeps rows tied at the nth
-#' value via min-rank. The `n = 1`, `with_ties = FALSE` case streams: it holds
+#' value via min-rank. Rows whose `order_by` is missing come last in both verbs,
+#' so they are returned only when fewer than `n` other rows exist. The `n = 1`, `with_ties = FALSE` case streams: it holds
 #' only the running winner per group, so memory scales with the number of groups
 #' (the result size), not the input. Other grouped cases buffer their input.
 #'
@@ -394,7 +395,8 @@ slice_tail.vectra_node <- function(.data, n = 1L) {
 # Group-aware slice: keep the n rows with the smallest (desc = FALSE) or largest
 # (desc = TRUE) order_col within each group. with_ties = FALSE uses an ordered
 # row_number (exactly n per group, deterministic); with_ties = TRUE uses min-rank
-# (includes rows tied at the nth value). Runs through the window node, so the
+# (includes rows tied at the nth value). Rows with a missing order_col come
+# behind all others, whichever the direction. Runs through the window node, so the
 # winning whole row -- geometry and all attributes -- is preserved.
 #
 # n == 1 without ties is the common case (one winner per group). It routes to
@@ -415,8 +417,9 @@ slice_tail.vectra_node <- function(.data, n = 1L) {
   orig_names <- schema$name
   rank_col <- ".__vtr_slice_rank"
   kind <- if (with_ties) "rank" else "row_number"
+  na <- if (with_ties) "tied" else "last"
   spec <- list(list(name = rank_col, kind = kind, col = order_col,
-                    offset = 1L, default = NULL, desc = desc))
+                    offset = 1L, default = NULL, desc = desc, na = na))
   win <- create_window_node(.data, spec)
   pred <- combine_predicates(list(bquote(.(as.name(rank_col)) <= .(n))),
                              environment(), c(orig_names, rank_col))

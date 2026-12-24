@@ -251,9 +251,17 @@ select.vectra_node <- function(.data, ...) {
 #' comparison, boolean, `is.na()`, `nchar()`, `substr()`, `grepl()`, `sub()`
 #' and `gsub()` (regular expressions by default, as in base R; `nchar()` and
 #' `substr()` count characters, and a regex `.` matches one whole character).
-#' Window functions (`row_number()`, `rank()`, `dense_rank()`,
-#' `lag()`, `lead()`, `cumsum()`, `cummean()`, `cummin()`, `cummax()`) are
-#' detected automatically and routed to a dedicated window node.
+#' Window functions (`row_number()`, `rank()`, `min_rank()`, `dense_rank()`,
+#' `percent_rank()`, `cume_dist()`, `ntile()`, `n()`, `lag()`, `lead()`,
+#' `cumsum()`, `cummean()`, `cummin()`, `cummax()`) are detected automatically
+#' and routed to a dedicated window node.
+#'
+#' The ranking functions take a column or `desc(column)`. A missing value
+#' (`NA` or `NaN`) gets the rank `NA` and does not count towards the ranks of
+#' the other rows, as in dplyr. `rank()` follows base R instead: it places
+#' missing values behind all others with distinct ranks, or returns `NA` for
+#' them with `na.last = "keep"`. Its ties share their lowest rank unless
+#' `ties.method = "average"` is given.
 #'
 #' When grouped, window functions respect partition boundaries.
 #'

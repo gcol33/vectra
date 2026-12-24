@@ -148,6 +148,16 @@
   `write_csv()` puts both in quotes, and `tbl_csv()` reads a quoted `""` or
   `"NA"` in a character column as a string. An empty field and a bare `NA` stay
   missing.
+* `min_rank()`, `percent_rank()`, `cume_dist()` and `row_number(col)` give a
+  missing value the rank `NA` and leave it out of the ranks of the other rows,
+  as in dplyr and as `dense_rank()` already did. They ranked it as the largest
+  value, so `min_rank(desc(x))` put missing values first. `rank()` places
+  missing values behind all others with distinct ranks, as in base R, and takes
+  `na.last = "keep"`.
+* `dense_rank()`, `percent_rank()` and `cume_dist()` accept `desc()`.
+* A grouped `slice_max()` returned rows with a missing `order_by` before the
+  largest values when `n > 1` or `with_ties = TRUE`. They come last now, as in
+  the ungrouped case.
 
 # vectra 0.14.1
 

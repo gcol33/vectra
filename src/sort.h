@@ -38,6 +38,9 @@ typedef struct {
 
     int64_t   total_rows;   /* exact row count, set once input is consumed;
                                -1 until the build phase completes */
+    int       count_present; /* set before the first pull to have present_rows
+                                counted */
+    int64_t   present_rows; /* rows whose first key is neither NA nor NaN */
 } SortNode;
 
 /* Default sort spill threshold, and the floor vectra_mem() enforces. */
@@ -63,6 +66,10 @@ SortNode *sort_node_create(VecNode *child, int n_keys, SortKey *keys,
    before that. Used by streaming consumers that need the partition size up
    front (window ntile/percent_rank/cume_dist). */
 int64_t sort_node_total_rows(const SortNode *sn);
+
+/* Number of those rows whose first sort key is neither NA nor NaN, for a sort
+   with count_present set. Known when the total is; -1 before that. */
+int64_t sort_node_present_rows(const SortNode *sn);
 
 /* Reserve through `grant` (a composite node's grant the sort is internal to)
    instead of registering as a budgeted node of its own. */

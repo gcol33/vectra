@@ -15,8 +15,14 @@
 #include <string.h>
 #include <math.h>
 
-/* Forward declaration */
+/* Forward declarations */
 static int vec_compare_values(const VecArray *arr, int64_t a, int64_t b);
+static int win_spec_sort_desc(const WinSpec *ws);
+
+/* Row order of two values: ascending, or descending when desc is set. */
+static inline int win_order(const VecArray *arr, int64_t a, int64_t b, int desc) {
+    return desc ? vec_compare_values(arr, b, a) : vec_compare_values(arr, a, b);
+}
 
 /* Output column type for a window spec given its input column type. lag/lead
    preserve a string input so string columns shift correctly; every other spec,
@@ -42,18 +48,19 @@ static inline double win_get_double(const VecArray *arr, int64_t i) {
 }
 
 /* Thread-safe merge sort for window index arrays.
-   Sorts indices[0..n-1] using arr for comparison.
+   Sorts indices[0..n-1] by their value in arr; rows of equal value keep their
+   order in both directions.
    tmp must be at least n elements.
    Sequential — safe to call from within OMP parallel for (grouped path). */
 static void win_merge_sort(int64_t *indices, int64_t *tmp, int64_t n,
-                           const VecArray *arr) {
+                           const VecArray *arr, int desc) {
     if (n <= 1) return;
     /* Insertion sort for small arrays */
     if (n <= 32) {
         for (int64_t i = 1; i < n; i++) {
             int64_t key = indices[i];
             int64_t j = i - 1;
-            while (j >= 0 && vec_compare_values(arr, indices[j], key) > 0) {
+            while (j >= 0 && win_order(arr, indices[j], key, desc) > 0) {
                 indices[j + 1] = indices[j];
                 j--;
             }
@@ -62,11 +69,11 @@ static void win_merge_sort(int64_t *indices, int64_t *tmp, int64_t n,
         return;
     }
     int64_t mid = n / 2;
-    win_merge_sort(indices, tmp, mid, arr);
-    win_merge_sort(indices + mid, tmp + mid, n - mid, arr);
+    win_merge_sort(indices, tmp, mid, arr, desc);
+    win_merge_sort(indices + mid, tmp + mid, n - mid, arr, desc);
     int64_t i = 0, j = mid, k = 0;
     while (i < mid && j < n) {
-        if (vec_compare_values(arr, indices[i], indices[j]) <= 0)
+        if (win_order(arr, indices[i], indices[j], desc) <= 0)
             tmp[k++] = indices[i++];
         else
             tmp[k++] = indices[j++];
@@ -80,13 +87,13 @@ static void win_merge_sort(int64_t *indices, int64_t *tmp, int64_t n,
 /* OMP task-parallel merge sort — only for top-level calls (ungrouped path).
    Uses OMP tasks to parallelize the recursive sort across cores. */
 static void win_merge_sort_par(int64_t *indices, int64_t *tmp, int64_t n,
-                               const VecArray *arr) {
+                               const VecArray *arr, int desc) {
     if (n <= 1) return;
     if (n <= 32) {
         for (int64_t i = 1; i < n; i++) {
             int64_t key = indices[i];
             int64_t j = i - 1;
-            while (j >= 0 && vec_compare_values(arr, indices[j], key) > 0) {
+            while (j >= 0 && win_order(arr, indices[j], key, desc) > 0) {
                 indices[j + 1] = indices[j];
                 j--;
             }
@@ -97,17 +104,17 @@ static void win_merge_sort_par(int64_t *indices, int64_t *tmp, int64_t n,
     int64_t mid = n / 2;
     if (n > VEC_OMP_THRESHOLD) {
         #pragma omp task shared(arr) if(n > VEC_OMP_THRESHOLD)
-        win_merge_sort_par(indices, tmp, mid, arr);
+        win_merge_sort_par(indices, tmp, mid, arr, desc);
         #pragma omp task shared(arr) if(n > VEC_OMP_THRESHOLD)
-        win_merge_sort_par(indices + mid, tmp + mid, n - mid, arr);
+        win_merge_sort_par(indices + mid, tmp + mid, n - mid, arr, desc);
         #pragma omp taskwait
     } else {
-        win_merge_sort_par(indices, tmp, mid, arr);
-        win_merge_sort_par(indices + mid, tmp + mid, n - mid, arr);
+        win_merge_sort_par(indices, tmp, mid, arr, desc);
+        win_merge_sort_par(indices + mid, tmp + mid, n - mid, arr, desc);
     }
     int64_t i = 0, j = mid, k = 0;
     while (i < mid && j < n) {
-        if (vec_compare_values(arr, indices[i], indices[j]) <= 0)
+        if (win_order(arr, indices[i], indices[j], desc) <= 0)
             tmp[k++] = indices[i++];
         else
             tmp[k++] = indices[j++];
@@ -121,7 +128,7 @@ static void win_merge_sort_par(int64_t *indices, int64_t *tmp, int64_t n,
 /* Top-level sort entry: uses parallel merge sort for large arrays,
    sequential for small.  Thread-safe, no global state. */
 static void win_sort_indices(int64_t *indices, int64_t n,
-                             const VecArray *arr) {
+                             const VecArray *arr, int desc) {
     int64_t *tmp = (int64_t *)malloc((size_t)n * sizeof(int64_t));
     if (!tmp) vectra_error("alloc failed in win_sort_indices");
 #ifdef _OPENMP
@@ -129,11 +136,11 @@ static void win_sort_indices(int64_t *indices, int64_t n,
         #pragma omp parallel
         {
             #pragma omp single
-            win_merge_sort_par(indices, tmp, n, arr);
+            win_merge_sort_par(indices, tmp, n, arr, desc);
         }
     } else {
 #endif
-        win_merge_sort(indices, tmp, n, arr);
+        win_merge_sort(indices, tmp, n, arr, desc);
 #ifdef _OPENMP
     }
 #endif
@@ -201,23 +208,81 @@ static int64_t win_ntile_bucket(int64_t pos0, int64_t N, int64_t k) {
     return nl + (pos0 - thr) / small + 1;
 }
 
-/* Assign row_number(desc(x)) = rank(desc, ties = "first") into result over the
-   ascending-sorted index array idx[0..n-1]: largest value gets 1, and within a
-   tie group the earlier-arriving row (lower original index) gets the smaller
-   number, so ties are not reversed. */
-static void win_row_number_desc(VecArray *result, const int64_t *idx,
-                                int64_t n, const VecArray *cmp_arr) {
-    int64_t i = 0;
-    while (i < n) {
-        int64_t j = i;
-        while (j + 1 < n && vec_compare_values(cmp_arr, idx[j + 1], idx[i]) == 0) j++;
-        int64_t base = n - j;  /* (# strictly greater) + 1 */
-        for (int64_t p = i; p <= j; p++) {
-            vec_array_set_valid(result, idx[p]);
-            result->buf.dbl[idx[p]] = (double)(base + (p - i));
-        }
-        i = j + 1;
+/* A ranking treats NA and NaN alike as missing. */
+static inline int win_is_missing(const VecArray *arr, int64_t i) {
+    return !vec_array_is_valid(arr, i) ||
+           (arr->type == VEC_DOUBLE && isnan(arr->buf.dbl[i]));
+}
+
+static inline int win_is_rank(WinKind k) {
+    return k == WIN_ROW_NUMBER || k == WIN_RANK || k == WIN_AVG_RANK ||
+           k == WIN_DENSE_RANK || k == WIN_PERCENT_RANK || k == WIN_CUME_DIST;
+}
+
+/* Value of a ranking for a row at 1-based position `pos` of the n non-missing
+   rows sorted in the direction of win_spec_sort_desc(). `first` is the position
+   of the first row with the same value, `dense` the number of distinct values
+   up to it. cume_dist() runs against its own order, so the rows at or below a
+   value are those from `first` to the end. The average rank needs the end of
+   the tie as well and is computed in win_rank_rows(). */
+static inline double win_rank_value(WinKind kind, int64_t pos, int64_t first,
+                                    int64_t dense, int64_t n) {
+    switch (kind) {
+    case WIN_ROW_NUMBER:   return (double)pos;
+    case WIN_RANK:         return (double)first;
+    case WIN_DENSE_RANK:   return (double)dense;
+    case WIN_PERCENT_RANK: return n <= 1 ? 0.0
+                                         : (double)(first - 1) / (double)(n - 1);
+    case WIN_CUME_DIST:    return (double)(n - first + 1) / (double)n;
+    default:               return 0.0;
     }
+}
+
+/* Rank of the k-th missing row (1-based) behind n non-missing ones, for a spec
+   that ranks missing values. */
+static inline double win_rank_missing(const WinSpec *ws, int64_t n, int64_t k) {
+    return (double)(ws->na_mode == WIN_NA_TIED ? n + 1 : n + k);
+}
+
+/* Evaluate a ranking over one partition: rows[0..len-1], or rows 0..len-1 when
+   `rows` is NULL. Writes out[row], and null_flags[row] = 1 where the result is
+   missing. */
+static void win_rank_rows(const WinSpec *ws, const VecArray *in,
+                          const int64_t *rows, int64_t len,
+                          double *out, uint8_t *null_flags) {
+    int64_t *idx = (int64_t *)malloc((size_t)(len > 0 ? len : 1) * sizeof(int64_t));
+    if (!idx) vectra_error("window: alloc failed (ranking)");
+    int64_t n = 0;
+    for (int64_t j = 0; j < len; j++) {
+        int64_t r = rows ? rows[j] : j;
+        if (!win_is_missing(in, r)) idx[n++] = r;
+    }
+    win_sort_indices(idx, n, in, win_spec_sort_desc(ws));
+
+    int64_t dense = 0;
+    for (int64_t i = 0, e; i < n; i = e) {
+        for (e = i + 1; e < n && vec_compare_values(in, idx[e], idx[i]) == 0; e++) {}
+        dense++;
+        for (int64_t k = i; k < e; k++)
+            out[idx[k]] = ws->kind == WIN_AVG_RANK
+                ? ((double)(i + 1) + (double)e) / 2.0
+                : win_rank_value(ws->kind, k + 1, i + 1, dense, n);
+    }
+
+    if (n < len) {
+        /* NaN ranks before NA, the order the external sort gives them. */
+        int64_t k = 0;
+        for (int na = 0; na <= 1; na++) {
+            for (int64_t j = 0; j < len; j++) {
+                int64_t r = rows ? rows[j] : j;
+                if (!win_is_missing(in, r) || vec_array_is_valid(in, r) == na)
+                    continue;
+                if (ws->na_mode == WIN_NA_KEEP) null_flags[r] = 1;
+                else out[r] = win_rank_missing(ws, n, ++k);
+            }
+        }
+    }
+    free(idx);
 }
 
 /* Evaluate grouped lag or lead over rows[0..glen-1].
@@ -249,29 +314,6 @@ static void win_grp_shift(const VecArray *in_arr, const int64_t *rows,
             }
         }
     }
-}
-
-/* Evaluate grouped cume_dist over rows[0..glen-1].
-   Uses thread-safe merge sort (no global state). */
-static void win_grp_cume_dist(const VecArray *in_arr, const int64_t *rows,
-                               int64_t glen, double *out_buf) {
-    int64_t *sorted = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-    int64_t *stmp   = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-    for (int64_t j = 0; j < glen; j++) sorted[j] = rows[j];
-    win_merge_sort(sorted, stmp, glen, in_arr);
-    int64_t si = 0;
-    while (si < glen) {
-        int64_t sj = si + 1;
-        while (sj < glen && vec_compare_values(in_arr,
-                sorted[sj], sorted[si]) == 0)
-            sj++;
-        double cd = (double)sj / (double)glen;
-        for (int64_t sk = si; sk < sj; sk++)
-            out_buf[sorted[sk]] = cd;
-        si = sj;
-    }
-    free(stmp);
-    free(sorted);
 }
 
 /* String lag/lead over a contiguous segment [start, end). Two-pass positional
@@ -353,144 +395,48 @@ static void win_eval_shift(const VecArray *input, int64_t start, int64_t end,
     }
 }
 
-/* Evaluate cume_dist for a contiguous segment using thread-safe merge sort. */
-static void win_eval_cume_dist(const VecArray *input, int64_t start,
-                               int64_t seg_len, VecArray *result) {
-    int64_t *idx = (int64_t *)malloc((size_t)seg_len * sizeof(int64_t));
-    for (int64_t i = 0; i < seg_len; i++) idx[i] = start + i;
-    win_sort_indices(idx, seg_len, input);
-    /* Groups of ties get cume_dist = (last position in group + 1) / n */
-    int64_t i = 0;
-    while (i < seg_len) {
-        int64_t j = i + 1;
-        while (j < seg_len && vec_compare_values(input, idx[j], idx[i]) == 0)
-            j++;
-        double cd = (double)j / (double)seg_len;
-        for (int64_t k = i; k < j; k++) {
-            vec_array_set_valid(result, idx[k]);
-            result->buf.dbl[idx[k]] = cd;
+/* Apply a window kernel over a partition held in rows 0..seg_len-1 */
+static void win_eval_segment(const WinSpec *ws, const VecArray *input,
+                             int64_t seg_len, VecArray *result) {
+    const int64_t start = 0, end = seg_len;
+    int offset = ws->offset;
+
+    if (input && win_is_rank(ws->kind)) {
+        uint8_t *null_flags = (uint8_t *)calloc((size_t)(seg_len > 0 ? seg_len : 1), 1);
+        if (!null_flags) vectra_error("window: alloc failed (ranking)");
+        win_rank_rows(ws, input, NULL, seg_len, result->buf.dbl, null_flags);
+        for (int64_t i = 0; i < seg_len; i++) {
+            if (null_flags[i]) vec_array_set_null(result, i);
+            else               vec_array_set_valid(result, i);
         }
-        i = j;
+        free(null_flags);
+        return;
     }
-    free(idx);
-}
 
-/* Apply a window kernel over a contiguous segment [start, end) */
-static VecArray win_eval_segment(WinKind kind, const VecArray *input,
-                                 int64_t start, int64_t end, int64_t n_total,
-                                 int offset, double default_val, int has_default,
-                                 int desc, VecArray *result) {
-    (void)n_total;
-    int64_t seg_len = end - start;
-
-    switch (kind) {
+    switch (ws->kind) {
     case WIN_LAG:
-        win_eval_shift(input, start, end, -1, offset, default_val,
-                       has_default, result);
+        win_eval_shift(input, start, end, -1, offset, ws->default_val,
+                       ws->has_default, result);
         break;
 
     case WIN_LEAD:
-        win_eval_shift(input, start, end, +1, offset, default_val,
-                       has_default, result);
+        win_eval_shift(input, start, end, +1, offset, ws->default_val,
+                       ws->has_default, result);
         break;
 
     case WIN_ROW_NUMBER:
-        if (input) {
-            /* Ordered row_number: 1..n by input column (deterministic, no ties) */
-            int64_t *idx = (int64_t *)malloc((size_t)seg_len * sizeof(int64_t));
-            for (int64_t i = 0; i < seg_len; i++) idx[i] = start + i;
-            win_sort_indices(idx, seg_len, input);
-            if (!desc) {
-                for (int64_t i = 0; i < seg_len; i++) {
-                    vec_array_set_valid(result, idx[i]);
-                    result->buf.dbl[idx[i]] = (double)(i + 1);
-                }
-            } else {
-                win_row_number_desc(result, idx, seg_len, input);
-            }
-            free(idx);
-        } else {
-            for (int64_t i = start; i < end; i++) {
-                vec_array_set_valid(result, i);
-                result->buf.dbl[i] = (double)(i - start + 1);
-            }
+        for (int64_t i = start; i < end; i++) {
+            vec_array_set_valid(result, i);
+            result->buf.dbl[i] = (double)(i - start + 1);
         }
         break;
 
-    case WIN_RANK: {
-        /* O(n log n) min_rank via sort-then-scan (thread-safe) */
-        int64_t *idx = (int64_t *)malloc((size_t)seg_len * sizeof(int64_t));
-        for (int64_t i = 0; i < seg_len; i++) idx[i] = start + i;
-        win_sort_indices(idx, seg_len, input);
-        int64_t rank = 1;
-        if (!desc) {
-            for (int64_t i = 0; i < seg_len; i++) {
-                if (i > 0 && vec_compare_values(input, idx[i], idx[i - 1]) != 0)
-                    rank = i + 1;
-                vec_array_set_valid(result, idx[i]);
-                result->buf.dbl[idx[i]] = (double)rank;
-            }
-        } else {
-            /* Descending min_rank: largest value gets rank 1 */
-            for (int64_t p = 0; p < seg_len; p++) {
-                int64_t i = seg_len - 1 - p;
-                if (p > 0 && vec_compare_values(input, idx[i], idx[i + 1]) != 0)
-                    rank = p + 1;
-                vec_array_set_valid(result, idx[i]);
-                result->buf.dbl[idx[i]] = (double)rank;
-            }
-        }
-        free(idx);
-        break;
-    }
-    case WIN_AVG_RANK: {
-        /* base::rank ties.method = "average": tied values share the mean of the
-           positions they would occupy. Sort-then-scan each equal-value run. */
-        int64_t *idx = (int64_t *)malloc((size_t)seg_len * sizeof(int64_t));
-        for (int64_t i = 0; i < seg_len; i++) idx[i] = start + i;
-        win_sort_indices(idx, seg_len, input);
-        int64_t i = 0;
-        while (i < seg_len) {
-            int64_t j = i + 1;
-            while (j < seg_len && vec_compare_values(input, idx[j], idx[i]) == 0)
-                j++;
-            /* positions (1-based) spanned by this run are i+1 .. j; their mean */
-            double avg = ((double)(i + 1) + (double)j) / 2.0;
-            for (int64_t k = i; k < j; k++) {
-                vec_array_set_valid(result, idx[k]);
-                result->buf.dbl[idx[k]] = avg;
-            }
-            i = j;
-        }
-        free(idx);
-        break;
-    }
     case WIN_N:
         for (int64_t i = start; i < end; i++) {
             vec_array_set_valid(result, i);
             result->buf.dbl[i] = (double)seg_len;
         }
         break;
-    case WIN_DENSE_RANK: {
-        /* O(n log n) dense_rank via sort-then-scan (thread-safe). dplyr returns
-           NA for an NA input row; NA sorts last, so skip those rows. */
-        int64_t *idx = (int64_t *)malloc((size_t)seg_len * sizeof(int64_t));
-        for (int64_t i = 0; i < seg_len; i++) idx[i] = start + i;
-        win_sort_indices(idx, seg_len, input);
-        int64_t rank = 1;
-        for (int64_t i = 0; i < seg_len; i++) {
-            if (!vec_array_is_valid(input, idx[i])) {
-                vec_array_set_null(result, idx[i]);
-                continue;
-            }
-            if (i > 0 && vec_compare_values(input, idx[i], idx[i - 1]) != 0)
-                rank++;
-            vec_array_set_valid(result, idx[i]);
-            result->buf.dbl[idx[i]] = (double)rank;
-        }
-        free(idx);
-        break;
-    }
 
     case WIN_CUMSUM: {
         double acc = 0.0;
@@ -575,36 +521,9 @@ static VecArray win_eval_segment(WinKind kind, const VecArray *input,
         break;
     }
 
-    case WIN_PERCENT_RANK: {
-        /* percent_rank = (rank - 1) / (n - 1), where rank is min_rank.
-           If n == 1, result is 0. */
-        int64_t *idx = (int64_t *)malloc((size_t)seg_len * sizeof(int64_t));
-        for (int64_t i = 0; i < seg_len; i++) idx[i] = start + i;
-        win_sort_indices(idx, seg_len, input);
-        int64_t rank = 1;
-        for (int64_t i = 0; i < seg_len; i++) {
-            if (i > 0 && vec_compare_values(input, idx[i], idx[i - 1]) != 0)
-                rank = i + 1;
-            vec_array_set_valid(result, idx[i]);
-            if (seg_len <= 1)
-                result->buf.dbl[idx[i]] = 0.0;
-            else
-                result->buf.dbl[idx[i]] = (double)(rank - 1) / (double)(seg_len - 1);
-        }
-        free(idx);
+    default:  /* rankings and roll_* kinds are handled before this switch */
         break;
     }
-
-    case WIN_CUME_DIST:
-        win_eval_cume_dist(input, start, seg_len, result);
-        break;
-
-    default:  /* roll_* kinds are handled before this switch */
-        break;
-    }
-
-    (void)seg_len;
-    return *result;
 }
 
 /* Normalize an order value to seconds: a Date (days since epoch) scales by
@@ -633,7 +552,7 @@ static void win_roll_segment(WinKind kind, const VecArray *val,
     int64_t *idx = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
     int64_t *tmp = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
     for (int64_t j = 0; j < glen; j++) idx[j] = rows[j];
-    win_merge_sort(idx, tmp, glen, ord);   /* ascending by order value */
+    win_merge_sort(idx, tmp, glen, ord, 0);   /* ascending by order value */
 
     int is_minmax = (kind == WIN_ROLL_MIN || kind == WIN_ROLL_MAX);
     int counts_only = (kind == WIN_ROLL_N);
@@ -885,9 +804,7 @@ static VecBatch *win_segment_batch(WindowNode *wn, VecArray *cols, int n_cols,
                              all_rows, glen, ws->window, &out);
             free(all_rows);
         } else {
-            win_eval_segment(ws->kind, in_arr, 0, glen, glen,
-                             ws->offset, ws->default_val, ws->has_default,
-                             ws->desc, &out);
+            win_eval_segment(ws, in_arr, glen, &out);
         }
 
         result->columns[n_cols + w] = out;
@@ -944,8 +861,9 @@ typedef struct {
     int64_t  seen;        /* rows processed so far in this partition */
     int64_t  cur_rank;    /* current min_rank (position of the peer group) */
     int64_t  dense;       /* current dense_rank */
-    VecArray prev;        /* snapshot of the previous row's order value */
-    int      prev_set;    /* 0 until the first row has been seen */
+    int64_t  missing;     /* rows with a missing value ranked so far */
+    VecArray prev;        /* snapshot of the last non-missing order value */
+    int      prev_set;    /* 0 until the first such row has been seen */
 
     /* cumulative aggregates (cumsum/cummean/cummin/cummax) */
     double   acc;         /* running sum or running extremum */
@@ -1125,6 +1043,34 @@ static void win_roll_stream_step(WinRunState *st, WinKind kind,
     }
 }
 
+/* One batch of a ranking over the globally sorted stream. Missing rows stand at
+   the start or the end of it and take no part in the running position. */
+static void win_rank_stream(const WinSpec *ws, WinRunState *st,
+                            const VecArray *in, int64_t n, int64_t present_n,
+                            VecArray *out) {
+    int64_t last = -1;                  /* last non-missing row of this batch */
+    for (int64_t i = 0; i < n; i++) {
+        if (win_is_missing(in, i)) {
+            if (ws->na_mode == WIN_NA_KEEP) {
+                vec_array_set_null(out, i);
+            } else {
+                vec_array_set_valid(out, i);
+                out->buf.dbl[i] = win_rank_missing(ws, present_n, ++st->missing);
+            }
+            continue;
+        }
+        int newgrp = last >= 0 ? vec_compare_values(in, i, last) != 0
+                   : !st->prev_set || !win_cells_equal(&st->prev, 0, in, i);
+        st->seen++;
+        if (newgrp) { st->cur_rank = st->seen; st->dense++; }
+        vec_array_set_valid(out, i);
+        out->buf.dbl[i] = win_rank_value(ws->kind, st->seen, st->cur_rank,
+                                         st->dense, present_n);
+        last = i;
+    }
+    if (last >= 0) win_snap_cell(st, in, last);
+}
+
 /* Ordered single-partition streaming: one child batch in, one out, carrying
    bounded per-spec running state. The child arrives in the order every spec
    needs (natural arrival order, or a global sort inserted below this node). */
@@ -1139,9 +1085,10 @@ static VecBatch *window_ostream_next(WindowNode *wn) {
     WinRunState *state = (WinRunState *)wn->run_state;
 
     /* The pre-sort has now consumed its input, so the partition size is known;
-       ntile / percent_rank / cume_dist need it. */
+       ntile, n() and the rankings of win_spec_needs_n() need it. */
     if (wn->count_src && wn->total_n < 0) {
         wn->total_n = sort_node_total_rows((const SortNode *)wn->count_src);
+        wn->present_n = sort_node_present_rows((const SortNode *)wn->count_src);
         if (wn->total_n < 0)
             vectra_error("window: partition size unavailable");
     }
@@ -1194,6 +1141,10 @@ static VecBatch *window_ostream_next(WindowNode *wn) {
             break;
 
         case WIN_ROW_NUMBER:
+            if (in_arr) {
+                win_rank_stream(ws, st, in_arr, n, wn->present_n, &out);
+                break;
+            }
             for (int64_t i = 0; i < n; i++) {
                 st->seen++;
                 vec_array_set_valid(&out, i);
@@ -1204,32 +1155,8 @@ static VecBatch *window_ostream_next(WindowNode *wn) {
         case WIN_RANK:
         case WIN_DENSE_RANK:
         case WIN_PERCENT_RANK:
-            for (int64_t i = 0; i < n; i++) {
-                /* dplyr's dense_rank returns NA for an NA input row. NA sorts
-                   last, so skip it without advancing the dense counter. (rank
-                   and percent_rank keep base-R behaviour here.) */
-                if (ws->kind == WIN_DENSE_RANK && in_arr &&
-                    !vec_array_is_valid(in_arr, i)) {
-                    vec_array_set_null(&out, i);
-                    continue;
-                }
-                int newgrp = (i == 0)
-                    ? (!st->prev_set ||
-                       !win_cells_equal(&st->prev, 0, in_arr, i))
-                    : (vec_compare_values(in_arr, i, i - 1) != 0);
-                st->seen++;
-                if (newgrp) { st->cur_rank = st->seen; st->dense++; }
-                vec_array_set_valid(&out, i);
-                if (ws->kind == WIN_RANK)
-                    out.buf.dbl[i] = (double)st->cur_rank;
-                else if (ws->kind == WIN_DENSE_RANK)
-                    out.buf.dbl[i] = (double)st->dense;
-                else
-                    out.buf.dbl[i] = (wn->total_n <= 1)
-                        ? 0.0
-                        : (double)(st->cur_rank - 1) / (double)(wn->total_n - 1);
-            }
-            if (n > 0) win_snap_cell(st, in_arr, n - 1);
+        case WIN_CUME_DIST:
+            win_rank_stream(ws, st, in_arr, n, wn->present_n, &out);
             break;
 
         case WIN_NTILE: {
@@ -1242,25 +1169,6 @@ static VecBatch *window_ostream_next(WindowNode *wn) {
             }
             break;
         }
-
-        case WIN_CUME_DIST:
-            /* Descending sort: when a new value group starts, every row already
-               streamed has a strictly greater value, so cume_dist for the group
-               is (N - rows_seen_so_far) / N. Constant within the peer group. */
-            for (int64_t i = 0; i < n; i++) {
-                int newgrp = (i == 0)
-                    ? (!st->prev_set ||
-                       !win_cells_equal(&st->prev, 0, in_arr, i))
-                    : (vec_compare_values(in_arr, i, i - 1) != 0);
-                if (newgrp)
-                    st->acc = (double)(wn->total_n - st->seen)
-                              / (double)wn->total_n;
-                st->seen++;
-                vec_array_set_valid(&out, i);
-                out.buf.dbl[i] = st->acc;
-            }
-            if (n > 0) win_snap_cell(st, in_arr, n - 1);
-            break;
 
         case WIN_N:
             /* Partition size repeated per row; total_n is set above from the
@@ -1579,100 +1487,21 @@ static VecBatch *window_next_batch(VecNode *self) {
                 int64_t glen = grp_lens[g];
                 int64_t *rows = grp_rows[g];
 
+                if (in_arr && win_is_rank(ws->kind)) {
+                    win_rank_rows(ws, in_arr, rows, glen, out.buf.dbl, null_flags);
+                    continue;
+                }
+
                 switch (ws->kind) {
                 case WIN_ROW_NUMBER:
-                    if (in_arr) {
-                        /* Ordered row_number: 1..glen by input column, no ties */
-                        int64_t *sorted = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                        int64_t *stmp   = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                        for (int64_t j = 0; j < glen; j++) sorted[j] = rows[j];
-                        win_merge_sort(sorted, stmp, glen, in_arr);
-                        if (ws->desc) {
-                            win_row_number_desc(&out, sorted, glen, in_arr);
-                        } else {
-                            for (int64_t j = 0; j < glen; j++)
-                                out.buf.dbl[sorted[j]] = (double)(j + 1);
-                        }
-                        free(stmp);
-                        free(sorted);
-                    } else {
-                        for (int64_t j = 0; j < glen; j++)
-                            out.buf.dbl[rows[j]] = (double)(j + 1);
-                    }
+                    for (int64_t j = 0; j < glen; j++)
+                        out.buf.dbl[rows[j]] = (double)(j + 1);
                     break;
 
-                case WIN_RANK: {
-                    int64_t *sorted = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    int64_t *stmp   = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    for (int64_t j = 0; j < glen; j++) sorted[j] = rows[j];
-                    win_merge_sort(sorted, stmp, glen, in_arr);
-                    int64_t rank = 1;
-                    if (!ws->desc) {
-                        for (int64_t j = 0; j < glen; j++) {
-                            if (j > 0 && vec_compare_values(in_arr,
-                                    sorted[j], sorted[j - 1]) != 0)
-                                rank = j + 1;
-                            out.buf.dbl[sorted[j]] = (double)rank;
-                        }
-                    } else {
-                        /* Descending min_rank: largest value gets rank 1 */
-                        for (int64_t p = 0; p < glen; p++) {
-                            int64_t j = glen - 1 - p;
-                            if (p > 0 && vec_compare_values(in_arr,
-                                    sorted[j], sorted[j + 1]) != 0)
-                                rank = p + 1;
-                            out.buf.dbl[sorted[j]] = (double)rank;
-                        }
-                    }
-                    free(stmp);
-                    free(sorted);
-                    break;
-                }
-                case WIN_AVG_RANK: {
-                    int64_t *sorted = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    int64_t *stmp   = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    for (int64_t j = 0; j < glen; j++) sorted[j] = rows[j];
-                    win_merge_sort(sorted, stmp, glen, in_arr);
-                    int64_t j = 0;
-                    while (j < glen) {
-                        int64_t e = j + 1;
-                        while (e < glen && vec_compare_values(in_arr,
-                                sorted[e], sorted[j]) == 0)
-                            e++;
-                        double avg = ((double)(j + 1) + (double)e) / 2.0;
-                        for (int64_t k = j; k < e; k++)
-                            out.buf.dbl[sorted[k]] = avg;
-                        j = e;
-                    }
-                    free(stmp);
-                    free(sorted);
-                    break;
-                }
                 case WIN_N:
                     for (int64_t j = 0; j < glen; j++)
                         out.buf.dbl[rows[j]] = (double)glen;
                     break;
-                case WIN_DENSE_RANK: {
-                    int64_t *sorted = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    int64_t *stmp   = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    for (int64_t j = 0; j < glen; j++) sorted[j] = rows[j];
-                    win_merge_sort(sorted, stmp, glen, in_arr);
-                    int64_t rank = 1;
-                    for (int64_t j = 0; j < glen; j++) {
-                        /* dplyr: an NA input row is NA (NA sorts last, skip it) */
-                        if (!vec_array_is_valid(in_arr, sorted[j])) {
-                            null_flags[sorted[j]] = 1;
-                            continue;
-                        }
-                        if (j > 0 && vec_compare_values(in_arr,
-                                sorted[j], sorted[j - 1]) != 0)
-                            rank++;
-                        out.buf.dbl[sorted[j]] = (double)rank;
-                    }
-                    free(stmp);
-                    free(sorted);
-                    break;
-                }
 
                 case WIN_LAG:
                     win_grp_shift(in_arr, rows, glen, -1, ws->offset,
@@ -1763,31 +1592,7 @@ static VecBatch *window_next_batch(VecNode *self) {
                     break;
                 }
 
-                case WIN_PERCENT_RANK: {
-                    int64_t *sorted = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    int64_t *stmp   = (int64_t *)malloc((size_t)glen * sizeof(int64_t));
-                    for (int64_t j = 0; j < glen; j++) sorted[j] = rows[j];
-                    win_merge_sort(sorted, stmp, glen, in_arr);
-                    int64_t rank = 1;
-                    for (int64_t j = 0; j < glen; j++) {
-                        if (j > 0 && vec_compare_values(in_arr,
-                                sorted[j], sorted[j - 1]) != 0)
-                            rank = j + 1;
-                        if (glen <= 1)
-                            out.buf.dbl[sorted[j]] = 0.0;
-                        else
-                            out.buf.dbl[sorted[j]] = (double)(rank - 1) / (double)(glen - 1);
-                    }
-                    free(stmp);
-                    free(sorted);
-                    break;
-                }
-
-                case WIN_CUME_DIST:
-                    win_grp_cume_dist(in_arr, rows, glen, out.buf.dbl);
-                    break;
-
-                default:  /* roll_* kinds are handled before this switch */
+                default:  /* rankings and roll_* are handled before this switch */
                     break;
                 }
             }
@@ -1863,10 +1668,8 @@ static VecBatch *window_next_batch(VecNode *self) {
                              &cols[oc], all_rows, n_rows, ws->window, &out);
             free(all_rows);
         } else {
-            win_eval_segment(ws->kind, in_col >= 0 ? &cols[in_col] : NULL,
-                             0, n_rows, n_rows,
-                             ws->offset, ws->default_val, ws->has_default,
-                             ws->desc, &out);
+            win_eval_segment(ws, in_col >= 0 ? &cols[in_col] : NULL,
+                             n_rows, &out);
         }
         result->columns[n_cols + w] = out;
         result->col_names[n_cols + w] = (char *)malloc(
@@ -1937,23 +1740,19 @@ static WinOrdClass win_spec_ord_class(const WinSpec *ws) {
     }
 }
 
-/* Whether a spec needs the partition row count before it can emit. */
+/* Whether a spec needs the partition's row counts before it can emit. */
 static int win_spec_needs_n(const WinSpec *ws) {
     return ws->kind == WIN_NTILE || ws->kind == WIN_PERCENT_RANK
-        || ws->kind == WIN_CUME_DIST || ws->kind == WIN_N;
+        || ws->kind == WIN_CUME_DIST || ws->kind == WIN_N
+        || (win_is_rank(ws->kind) && ws->na_mode != WIN_NA_KEEP);
 }
 
-/* Sort direction for a WORD_BY_INPUT spec. rank/row_number honor desc();
-   cume_dist sorts descending so each value's "count of rows <= it" equals
-   the partition size minus the rows already streamed (an O(1) forward pass).
-   The rank/dense_rank/percent_rank math is direction-agnostic (running
-   position with equality-based ties), so only the sort key uses this. */
+/* Sort direction of a ranking: its desc() flag, reversed for cume_dist(), so
+   that each value's "count of rows <= it" equals the number of rows minus those
+   already passed (an O(1) forward pass). */
 static int win_spec_sort_desc(const WinSpec *ws) {
-    if (ws->kind == WIN_RANK || ws->kind == WIN_ROW_NUMBER)
-        return ws->desc ? 1 : 0;
-    if (ws->kind == WIN_CUME_DIST)
-        return 1;
-    return 0;
+    int desc = ws->desc ? 1 : 0;
+    return ws->kind == WIN_CUME_DIST ? !desc : desc;
 }
 
 /* Row-id column name for the spill-safe streaming pipeline. Unlikely to clash
@@ -2097,16 +1896,14 @@ VecNode *window_node_create(VecNode *child,
                 vectra_error("window: order column not found: %s", sort_col);
             sk[0].col_index = idx;
             sk[0].descending = sort_col_desc;
-            /* NA behaves as the maximum value (flips with desc): a descending
-               value sort (cume_dist, rank) then streams NA first, matching the
-               "NA is the largest value" window semantics. */
-            sk[0].na_last = 0;
+            sk[0].na_last = 1;
         }
         sk[n_ord].col_index = rowid_idx;   /* stable tiebreak; reverse for lead */
         sk[n_ord].descending = reverse;
         sk[n_ord].na_last = 0;             /* row-id is never NA */
         SortNode *sn = sort_node_create((VecNode *)rid, n_ord + 1, sk,
                                         temp_dir, VECTRA_SORT_MEM_DEFAULT);
+        sn->count_present = needs_n;
         src = (VecNode *)sn;
     }
 
@@ -2128,6 +1925,7 @@ VecNode *window_node_create(VecNode *child,
     wn->run_state = ostream
         ? calloc((size_t)n_wins, sizeof(WinRunState)) : NULL;
     wn->total_n = -1;
+    wn->present_n = -1;
     wn->count_src = (ostream && needs_n) ? (void *)src : NULL;
 
     const VecSchema *cs = &src->output_schema;

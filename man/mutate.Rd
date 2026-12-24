@@ -22,9 +22,17 @@ Supported expression types: arithmetic (\code{+}, \code{-}, \code{*}, \code{/}, 
 comparison, boolean, \code{is.na()}, \code{nchar()}, \code{substr()}, \code{grepl()}, \code{sub()}
 and \code{gsub()} (regular expressions by default, as in base R; \code{nchar()} and
 \code{substr()} count characters, and a regex \code{.} matches one whole character).
-Window functions (\code{row_number()}, \code{rank()}, \code{dense_rank()},
-\code{lag()}, \code{lead()}, \code{cumsum()}, \code{cummean()}, \code{cummin()}, \code{cummax()}) are
-detected automatically and routed to a dedicated window node.
+Window functions (\code{row_number()}, \code{rank()}, \code{min_rank()}, \code{dense_rank()},
+\code{percent_rank()}, \code{cume_dist()}, \code{ntile()}, \code{n()}, \code{lag()}, \code{lead()},
+\code{cumsum()}, \code{cummean()}, \code{cummin()}, \code{cummax()}) are detected automatically
+and routed to a dedicated window node.
+
+The ranking functions take a column or \code{desc(column)}. A missing value
+(\code{NA} or \code{NaN}) gets the rank \code{NA} and does not count towards the ranks of
+the other rows, as in dplyr. \code{rank()} follows base R instead: it places
+missing values behind all others with distinct ranks, or returns \code{NA} for
+them with \code{na.last = "keep"}. Its ties share their lowest rank unless
+\code{ties.method = "average"} is given.
 
 When grouped, window functions respect partition boundaries.
 
