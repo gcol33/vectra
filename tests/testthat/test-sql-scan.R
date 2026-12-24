@@ -145,3 +145,32 @@ test_that("csv -> sqlite -> collect round-trip works", {
   expect_equal(nrow(result), 10)
   expect_equal(result$mpg, mtcars$mpg[1:10])
 })
+
+test_that("write_sqlite writes a table of more leaf pages than one interior page holds", {
+  skip_if_not_installed("RSQLite")
+  skip_if_not_installed("DBI")
+  db <- tempfile(fileext = ".sqlite")
+  on.exit(unlink(db))
+
+  # About 70 bytes a row: some 1000 leaf pages of 4096 bytes, which need
+  # several interior pages under a root.
+  n <- 60000L
+  df <- data.frame(id = seq_len(n),
+                   v = seq_len(n) / 7,
+                   s = sprintf("row-%06d-%s", seq_len(n), strrep("x", 40)),
+                   stringsAsFactors = FALSE)
+  write_sqlite(df, db, "t")
+  expect_gt(file.size(db), 1000 * 4096)
+
+  back <- tbl_sqlite(db, "t") |> collect()
+  expect_equal(back$id, df$id)
+  expect_equal(back$v, df$v)
+  expect_equal(back$s, df$s)
+
+  con <- DBI::dbConnect(RSQLite::SQLite(), db)
+  on.exit(DBI::dbDisconnect(con), add = TRUE, after = FALSE)
+  expect_equal(DBI::dbGetQuery(con, "PRAGMA integrity_check")[[1]], "ok")
+  expect_equal(DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM t")$n, n)
+  hit <- DBI::dbGetQuery(con, "SELECT s FROM t WHERE rowid IN (1, 31234, 60000)")
+  expect_equal(hit$s, df$s[c(1L, 31234L, 60000L)])
+})

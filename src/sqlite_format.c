@@ -736,6 +736,19 @@ static void gbuf_ensure(GrowBuf *g, int64_t need) {
     }
 }
 
+/* A finished B-tree page as its parent sees it: the page number and the
+   largest rowid stored beneath it. */
+typedef struct {
+    uint32_t page_no;
+    int64_t  max_rowid;
+} WriterChild;
+
+/* An interior cell is a 4-byte child page number plus a rowid varint of at
+   most 9 bytes, and takes a 2-byte cell pointer; the last child of a page is
+   its right-most pointer and takes no cell. */
+#define WRITER_INTERIOR_MAX_CELLS ((WRITER_PAGE_SIZE - 12) / (2 + 4 + 9))
+#define WRITER_INTERIOR_FANOUT    (WRITER_INTERIOR_MAX_CELLS + 1)
+
 /* Bound value for a column */
 typedef struct {
     int type; /* SQLFMT_NULL, SQLFMT_INTEGER, SQLFMT_FLOAT, SQLFMT_TEXT */
@@ -761,10 +774,7 @@ struct SqlfmtWriter {
     int     cur_ptr_end;       /* offset past the last cell pointer (grows up) */
 
     /* Completed leaf pages */
-    struct {
-        uint32_t page_no;
-        int64_t  max_rowid;
-    } *leaves;
+    WriterChild *leaves;
     int n_leaves;
     int leaves_cap;
 
@@ -1072,45 +1082,67 @@ void sqlfmt_writer_close(SqlfmtWriter *w) {
     } else if (w->n_leaves == 1) {
         data_root = w->leaves[0].page_no;
     } else {
-        /* Build interior page(s) pointing to leaf pages.
-           For simplicity, build a single interior page (supports up to
-           ~500 leaves with 4096-byte pages = millions of rows). */
-        uint8_t ipage[WRITER_PAGE_SIZE];
-        memset(ipage, 0, WRITER_PAGE_SIZE);
+        /* Build interior levels bottom-up until one page covers everything.
+           Each level spreads its children evenly over the fewest pages that
+           hold them, so every interior page has at least two children. */
+        WriterChild *level = w->leaves;
+        int n_level = w->n_leaves;
+        int owns_level = 0;
 
-        data_root = w->next_page_no;
+        while (n_level > 1) {
+            int n_pages = (n_level + WRITER_INTERIOR_FANOUT - 1) /
+                          WRITER_INTERIOR_FANOUT;
+            WriterChild *parents =
+                (WriterChild *)malloc((size_t)n_pages * sizeof(WriterChild));
+            if (!parents) break;
+            int base = n_level / n_pages;
+            int extra = n_level % n_pages;
+            int child = 0;
 
-        /* Interior page header: 12 bytes */
-        ipage[0] = 0x05; /* table B-tree interior */
-        /* right_child = last leaf page */
-        write_be32(ipage + 8, w->leaves[w->n_leaves - 1].page_no);
+            for (int p = 0; p < n_pages; p++) {
+                int n_children = base + (p < extra ? 1 : 0);
+                const WriterChild *kids = level + child;
 
-        int n_interior_cells = w->n_leaves - 1;
-        write_be16(ipage + 3, (uint16_t)n_interior_cells);
+                uint8_t ipage[WRITER_PAGE_SIZE];
+                memset(ipage, 0, WRITER_PAGE_SIZE);
+                ipage[0] = 0x05; /* table B-tree interior */
+                write_be16(ipage + 3, (uint16_t)(n_children - 1));
+                /* right_child = last child of this page */
+                write_be32(ipage + 8, kids[n_children - 1].page_no);
 
-        int ptr_off = 12; /* cell pointers start after 12-byte header */
-        int content_end = WRITER_PAGE_SIZE;
+                int ptr_off = 12; /* cell pointers start after 12-byte header */
+                int content_end = WRITER_PAGE_SIZE;
+                for (int i = 0; i < n_children - 1; i++) {
+                    /* Interior cell: 4-byte child page + rowid varint */
+                    uint8_t cell[13];
+                    write_be32(cell, kids[i].page_no);
+                    int clen = 4 + write_varint(cell + 4, kids[i].max_rowid);
 
-        for (int i = 0; i < n_interior_cells; i++) {
-            /* Interior cell: 4-byte child page + rowid varint */
-            uint8_t cell[13];
-            int clen = 0;
-            write_be32(cell, w->leaves[i].page_no);
-            clen = 4;
-            clen += write_varint(cell + 4, w->leaves[i].max_rowid);
+                    content_end -= clen;
+                    memcpy(ipage + content_end, cell, (size_t)clen);
+                    write_be16(ipage + ptr_off, (uint16_t)content_end);
+                    ptr_off += 2;
+                }
+                write_be16(ipage + 5, (uint16_t)content_end); /* content area start */
 
-            content_end -= clen;
-            memcpy(ipage + content_end, cell, (size_t)clen);
-            write_be16(ipage + ptr_off, (uint16_t)content_end);
-            ptr_off += 2;
+                int64_t offset = (int64_t)(w->next_page_no - 1) * WRITER_PAGE_SIZE;
+                SQLFMT_FSEEK64(w->fp, offset);
+                fwrite(ipage, 1, WRITER_PAGE_SIZE, w->fp);
+
+                parents[p].page_no = w->next_page_no;
+                parents[p].max_rowid = kids[n_children - 1].max_rowid;
+                w->next_page_no++;
+                child += n_children;
+            }
+
+            if (owns_level) free(level);
+            level = parents;
+            n_level = n_pages;
+            owns_level = 1;
         }
 
-        write_be16(ipage + 5, (uint16_t)content_end); /* content area start */
-
-        int64_t offset = (int64_t)(data_root - 1) * WRITER_PAGE_SIZE;
-        SQLFMT_FSEEK64(w->fp, offset);
-        fwrite(ipage, 1, WRITER_PAGE_SIZE, w->fp);
-        w->next_page_no++;
+        data_root = level[0].page_no;
+        if (owns_level) free(level);
     }
 
     /* Build page 1: database header + sqlite_master leaf page */
