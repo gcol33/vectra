@@ -79,6 +79,10 @@
   grouped by function.
 * `substring(x, first)` without `last` reads to the end of the string, as in
   base R; it failed with "subscript out of bounds".
+* `roll_sum()`, `roll_mean()`, `roll_min()`, `roll_max()` and `roll_n()` give
+  rows that share a time the same window. Of several such rows each saw only
+  the ones sorted ahead of it, so two readings at one time gave `roll_n()` 1
+  and 2 where both are 2.
 
 # vectra 0.14.1
 
