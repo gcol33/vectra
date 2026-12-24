@@ -144,10 +144,14 @@
   }
 
   if (fn == "substr" || fn == "substring") {
+    if (length(expr) < 3L || (fn == "substr" && length(expr) < 4L))
+      stop(sprintf("%s() needs a start and a stop position", fn))
+    # base::substring() reads to the end of the string when `last` is absent
+    stop_expr <- if (length(expr) >= 4L) expr[[4]] else 1000000L
     return(list(kind = "substr",
                 operand = serialize_expr(expr[[2]], env, cols),
                 start = serialize_expr(expr[[3]], env, cols),
-                stop = serialize_expr(expr[[4]], env, cols)))
+                stop = serialize_expr(stop_expr, env, cols)))
   }
 
   if (fn == "grepl") {

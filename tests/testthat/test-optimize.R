@@ -168,3 +168,13 @@ test_that("dense_rank produces correct results", {
   result <- tbl(f) |> mutate(r = dense_rank(x)) |> collect()
   expect_equal(result$r, c(3, 1, 2, 1, 3))
 })
+
+test_that("substring without last reads to the end of the string", {
+  df <- data.frame(s = c("abcdef", "xy", "", NA), stringsAsFactors = FALSE)
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  result <- tbl(f) |> mutate(tail = substring(s, 3)) |> collect()
+  expect_equal(result$tail, substring(df$s, 3))
+  expect_error(tbl(f) |> mutate(x = substr(s, 2)), "start and a stop")
+})
