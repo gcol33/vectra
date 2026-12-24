@@ -142,3 +142,22 @@ test_that("grepl with fixed string match works", {
   result <- tbl(f) |> filter(grepl("hello", s)) |> collect()
   expect_equal(nrow(result), 2)
 })
+
+test_that("reframe keeps the group whose key is NA", {
+  df <- data.frame(g = c("a", "a", NA, "b", NA), h = c(1, 2, 1, NA, 1),
+                   x = c(1, 2, 3, 4, 5), stringsAsFactors = FALSE)
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+
+  one <- tbl(f) |> group_by(g) |> reframe(r = range(x))
+  expect_equal(one$g, c("a", "a", "b", "b", NA, NA))
+  expect_equal(one$r, c(1, 2, 4, 4, 3, 5))
+
+  two <- tbl(f) |> group_by(g, h) |> reframe(n = length(x), s = sum(x))
+  two <- two[order(two$s), ]
+  expect_equal(two$g, c("a", "a", "b", NA))
+  expect_equal(two$h, c(1, 2, NA, 1))
+  expect_equal(two$n, c(1L, 1L, 1L, 2L))
+  expect_equal(two$s, c(1, 2, 4, 8))
+})

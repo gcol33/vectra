@@ -179,12 +179,13 @@ do_expand_across <- function(expr, schema_names, env, proxy = NULL) {
   # still depends on there being several or named functions.
   append_fn <- !is.null(fn_names) || length(fn_list) > 1
 
-  # Generate expressions
+  # Generate expressions, column-major as dplyr does: every function of the
+  # first column, then every function of the second.
   result <- list()
-  for (fi in seq_along(fn_list)) {
-    fn_label <- if (!is.null(fn_names) && nzchar(fn_names[fi])) fn_names[fi]
-                else as.character(fi)
-    for (col in selected_cols) {
+  for (col in selected_cols) {
+    for (fi in seq_along(fn_list)) {
+      fn_label <- if (!is.null(fn_names) && nzchar(fn_names[fi])) fn_names[fi]
+                  else as.character(fi)
       # Determine output name
       if (!is.null(names_pattern)) {
         out_name <- names_pattern

@@ -95,3 +95,23 @@ test_that("across with named function list", {
   expect_equal(result$x_total[result$g == "a"], 3)
   expect_equal(result$x_avg[result$g == "a"], 1.5)
 })
+
+test_that("across with several functions orders its output by column, then function", {
+  df <- data.frame(g = c("a", "a", "b"), x = c(1, 2, 3), y = c(4, 5, 6),
+                   stringsAsFactors = FALSE)
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  s <- tbl(f) |>
+    group_by(g) |>
+    summarise(across(c(x, y), list(total = sum, avg = mean))) |>
+    collect()
+  expect_equal(names(s), c("g", "x_total", "x_avg", "y_total", "y_avg"))
+  expect_equal(s$y_avg[s$g == "a"], 4.5)
+
+  m <- tbl(f) |>
+    mutate(across(c(x, y), list(p = ~ .x + 1, d = ~ .x * 2))) |>
+    collect()
+  expect_equal(names(m), c("g", "x", "y", "x_p", "x_d", "y_p", "y_d"))
+  expect_equal(m$y_d, c(8, 10, 12))
+})

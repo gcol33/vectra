@@ -44,8 +44,7 @@ reframe.vectra_node <- function(.data, ...) {
     as.data.frame(results, stringsAsFactors = FALSE)
   } else {
     # Grouped: split-apply-combine
-    split_idx <- interaction(df[groups], drop = TRUE)
-    pieces <- split(df, split_idx, drop = TRUE)
+    pieces <- split(df, .reframe_group_id(df[groups]))
 
     result_list <- lapply(pieces, function(chunk) {
       env <- list2env(chunk, parent = parent.frame())
@@ -64,4 +63,20 @@ reframe.vectra_node <- function(.data, ...) {
     rownames(result) <- NULL
     result
   }
+}
+
+# Integer group id per row for a data.frame of key columns. Rows share an id
+# exactly when every key is equal, with NA equal to NA, so a group whose key is
+# missing is kept. Ids ascend with the sorted keys, the first key varying
+# fastest and NA last.
+.reframe_group_id <- function(keys) {
+  id <- rep.int(1, nrow(keys))
+  width <- 1
+  for (col in keys) {
+    lev <- sort(unique(col), na.last = TRUE)
+    id <- id + (match(col, lev) - 1) * width
+    id <- match(id, sort(unique(id)))
+    width <- max(id, 1)
+  }
+  id
 }

@@ -364,3 +364,20 @@ test_that("summarise default .groups = 'drop_last' drops last group", {
   result <- tbl(f) |> group_by(g1, g2) |> summarise(s = sum(v))
   expect_equal(result$.groups, "g1")
 })
+
+test_that("relocate accepts an anchor that is among the moved columns", {
+  df <- data.frame(a = 1, b = 2, c = 3, d = 4)
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  expect_equal(names(collect(relocate(tbl(f), d, .after = last_col()))),
+               c("a", "b", "c", "d"))
+  expect_equal(names(collect(relocate(tbl(f), c, d, .before = c))),
+               c("a", "b", "c", "d"))
+  expect_equal(names(collect(relocate(tbl(f), d, b, .after = b))),
+               c("a", "d", "b", "c"))
+  expect_equal(names(collect(relocate(tbl(f), a, .after = d))),
+               c("b", "c", "d", "a"))
+  expect_equal(names(collect(relocate(tbl(f), d, .before = a))),
+               c("d", "a", "b", "c"))
+})

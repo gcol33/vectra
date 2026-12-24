@@ -92,25 +92,19 @@ relocate.vectra_node <- function(.data, ..., .before = NULL, .after = NULL) {
 
   remaining <- setdiff(existing, to_move)
 
+  # The moved columns go in after the first `n_lead` of the columns that stay.
+  # The anchor's position is taken in the input order, so an anchor that is
+  # itself being moved still marks a place.
+  remaining_pos <- match(remaining, existing)
   if (!is.null(.before)) {
-    pos <- match(.before[1], remaining)
-    if (is.na(pos)) stop(sprintf(".before column not found: %s", .before[1]))
-    if (pos > 1) {
-      out_names <- c(remaining[seq_len(pos - 1)], to_move, remaining[pos:length(remaining)])
-    } else {
-      out_names <- c(to_move, remaining)
-    }
+    n_lead <- sum(remaining_pos < match(.before[1], existing))
   } else if (!is.null(.after)) {
-    pos <- match(.after[1], remaining)
-    if (is.na(pos)) stop(sprintf(".after column not found: %s", .after[1]))
-    if (pos < length(remaining)) {
-      out_names <- c(remaining[seq_len(pos)], to_move, remaining[(pos + 1):length(remaining)])
-    } else {
-      out_names <- c(remaining, to_move)
-    }
+    n_lead <- sum(remaining_pos <= match(.after[1], existing))
   } else {
-    out_names <- c(to_move, remaining)
+    n_lead <- 0L
   }
+  out_names <- c(remaining[seq_len(n_lead)], to_move,
+                 remaining[seq_len(length(remaining) - n_lead) + n_lead])
 
   expr_lists <- vector("list", length(out_names))
   new_xptr <- .Call(C_project_node, .data$.node, out_names, expr_lists)
