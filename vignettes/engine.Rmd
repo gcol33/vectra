@@ -824,7 +824,7 @@ threshold or when the platform does not support OpenMP.
 | Operation | Threshold | Schedule | Notes |
 |:----------|:----------|:---------|:------|
 | `filter()` (selection vector build) | 32,768 rows | parallel prefix sum | Two-phase: count matches per thread, then write at offsets |
-| `grepl()` with regex | 1,000 rows | `dynamic, 64` | Per-thread regex compilation for thread safety |
+| `grepl()` with regex | 1,000 rows | `dynamic, 64` | One compiled pattern shared by all threads, working memory per thread |
 | `levenshtein()`, `dl_dist()`, `jaro_winkler()` | 1,000 rows | `dynamic, 64` | Fuzzy string distance in mutate expressions |
 | Sort (merge sort) | 32,768 rows | `task` | Recursive task spawning for parallel merge sort; a single numeric key uses a radix sort instead |
 | Sort (emit gather) | 32,768 rows x columns | `static` | Fixed-width columns of each emitted batch gathered in one parallel loop |
@@ -849,10 +849,10 @@ operations use a lower threshold of 1,000 rows because their per-element cost
 
 ### Thread safety
 
-Regex operations (`grepl` with regex patterns) compile the POSIX regex once per
-thread. Each thread owns its own `regex_t` instance, allocated in thread-local
-scope inside the `#pragma omp parallel` block. This avoids both contention and
-the overhead of recompiling the regex per row.
+Regex operations (`grepl` with regex patterns) compile the pattern once per
+batch. A compiled pattern is read-only and shared by all threads; each thread
+allocates its own working memory for the search inside the
+`#pragma omp parallel` block, so the threads do not contend.
 
 The filter node uses a parallel prefix sum to build the selection vector without
 locking. Each thread counts matches in its chunk, a sequential scan computes

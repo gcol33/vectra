@@ -66,6 +66,36 @@
   `start` or `end` that is `NA`, a `start` after its `end`, an `NA` key in
   `by`), with `NA` in the `y` columns, as its documentation says a left join
   keeps every `x` row. They were dropped.
+* The string functions work on characters instead of bytes, as in base R.
+  `nchar()` counts characters and `substr()` / `substring()` cut at character
+  positions, so `substr("Zürich", 2, 3)` is `"ür"`; it used to cut inside the
+  two bytes of the "ü" and return a string that is not valid UTF-8. In
+  `grepl()`, `sub()`, `gsub()` and `str_extract()` a `.` or a bracket
+  expression matches one whole character: `sub("^(.)", "<\\1>", "été")` is
+  `"<é>té"`, where it returned half of the "é". `[[:alpha:]]`, `\\w` and
+  `ignore.case = TRUE` know letters outside ASCII, and `toupper()` /
+  `tolower()` convert them (`toupper("été")` is `"ÉTÉ"`; such letters were
+  left unchanged).
+* Regular expressions run on an engine that is part of the package, so a
+  pattern means the same on every platform; the system's `regex.h` (and
+  `-lregex` on Windows) is no longer used. The syntax is the one of base R's
+  default engine and now also covers `\\w`, `\\d`, `\\s`, `\\b`, `\\<`, `\\>`,
+  `(?:...)`, a leading `(?i)`, non-greedy quantifiers (`*?`, `+?`) and
+  back-references inside the pattern (`(.)\\1`). The match is the leftmost
+  and, among those, the longest. The search time is linear in the length of
+  the text for a pattern without a back-reference. `\\b` holds at a word
+  boundary only, where base R's `gsub("\\b", ...)` matches between all
+  characters.
+* `gsub()` with a pattern that can match the empty string replaces every
+  empty match, as base R does: `gsub("a*", "-", "abc")` is `"-b-c-"` (it was
+  `"-bc"`) and `gsub("", "-", "abc")` is `"-a-b-c-"` (the string came back
+  unchanged).
+* `summarise()` returns a logical column for `any()` and `all()`, as base R
+  and dplyr do. They came back as doubles holding 0 and 1, so
+  `summarise(a = any(x)) |> filter(a)` failed with "filter predicate must
+  evaluate to boolean".
+* `collect()` no longer fails with "invalid multibyte string" on a character
+  column that holds bytes which are not valid UTF-8.
 * `bind_rows()` of factor columns whose levels differ returns a character
   column holding every value; it returned a factor with the first input's
   levels and `NA` for each value of the other inputs outside them. A full join

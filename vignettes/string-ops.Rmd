@@ -95,9 +95,11 @@ downstream node sees it.
 
 ### Case conversion
 
-`toupper()` and `tolower()` convert ASCII characters in place. These are pure
-byte-level operations (A-Z mapped to a-z and vice versa), so they are
-effectively free compared to the I/O cost of reading the column from disk.
+`toupper()` and `tolower()` map every letter that has another case, as base
+R does: "é" becomes "É" and "ж" becomes "Ж", while a letter without a
+single-character counterpart ("ß") stays as it is. A column that holds only
+ASCII text is converted in place, so the cost is small compared to the I/O
+cost of reading the column from disk.
 
 ```{r case}
 tbl(f) |>
@@ -113,9 +115,9 @@ directly to the outer one, with no intermediate allocation visible from R.
 
 ### String length
 
-`nchar()` returns the byte length of each string as a double (vectra's
-integer type). This is useful for filtering out suspiciously short or long
-entries that might indicate data-entry errors.
+`nchar()` returns the number of characters in each string. This is useful
+for filtering out suspiciously short or long entries that might indicate
+data-entry errors.
 
 ```{r nchar}
 tbl(f) |>
@@ -124,16 +126,12 @@ tbl(f) |>
   collect()
 ```
 
-Because vectra operates on raw bytes, `nchar()` returns the byte length, not
-the number of Unicode code points. For pure ASCII text (English letters,
-digits, common punctuation), bytes and characters are the same thing. But for
-multi-byte UTF-8 characters such as accented letters ("ü" = 2 bytes, "é" = 2
-bytes) or CJK ideographs (3 bytes each), the reported length will be higher
-than what `base::nchar()` returns in R. The same applies to `substr()`: its
-start and stop positions refer to byte offsets. In ecological data, this
-rarely matters because taxonomic names and site codes are overwhelmingly
-ASCII, but it is worth keeping in mind if your data contains place names with
-diacritics or observer names in non-Latin scripts.
+Strings are stored as UTF-8, and a character is one Unicode code point, so
+`nchar()` gives the same count as `base::nchar()`: "Zürich" has six
+characters although it takes seven bytes. The same holds for `substr()`: its
+start and stop positions count characters, and it never cuts an accented
+letter or a CJK ideograph in half. A letter written as a base letter followed
+by a combining accent counts as two characters, as it does in base R.
 
 ### Extracting substrings
 
@@ -237,17 +235,13 @@ concatenating five columns versus two.
 ## Pattern matching: fixed strings
 
 vectra's `grepl()`, `gsub()`, and `sub()` accept a `fixed` parameter that
-controls whether the pattern is treated as a literal byte sequence or as a
-POSIX regular expression. When `fixed = TRUE` (the default in vectra), the
-engine uses a direct substring search, which avoids the cost of compiling a
-regex automaton. For exact substring tests and simple replacements, this is
-the right choice.
-
-vectra defaults to `fixed = TRUE`, which differs from base R where
-`fixed` defaults to `FALSE`. We chose this default because in our experience
-the majority of string filtering and replacement tasks in data cleaning
-involve literal substrings, not regex patterns. When you need actual regex,
-pass `fixed = FALSE` explicitly. This is covered in the next section.
+controls whether the pattern is treated as a literal string or as a regular
+expression. As in base R the default is `fixed = FALSE`, a regular
+expression. With `fixed = TRUE` the engine uses a direct substring search and
+no character of the pattern has a special meaning, which is the right choice
+for exact substring tests and simple replacements: `gsub(".", "", x,
+fixed = TRUE)` removes the dots, while without `fixed = TRUE` the `.` matches
+every character. Regular expressions are covered in the next section.
 
 ### Filtering with grepl
 
@@ -287,7 +281,8 @@ tbl(f2) |>
   collect()
 ```
 
-Every hyphen becomes an underscore. Since `fixed = TRUE` is the default,
+Every hyphen becomes an underscore. A hyphen has no special meaning in a
+regular expression either, so
 writing `gsub("-", "_", site)` without the explicit argument produces the
 same result.
 
@@ -318,20 +313,35 @@ In the first row, only the first "dead" is uppercased; the second "dead" in
 
 ## Pattern matching: regex
 
-When literal substring matching is not enough, vectra supports full POSIX
-regular expressions by passing `fixed = FALSE`. The C engine compiles each
-regex pattern once per batch using `regcomp()` and applies it across all rows.
-For batches with more than 1000 rows, the matching loop is parallelized with
-OpenMP, with each thread compiling its own copy of the regex for thread
-safety.
+When literal substring matching is not enough, the pattern is read as a
+regular expression (the default, `fixed = FALSE`). vectra compiles each
+pattern once per batch with its own regex engine and applies it across all
+rows. For batches with more than 1000 rows, `grepl()` runs the matching loop
+on several threads with OpenMP; the compiled pattern is shared and each
+thread has its own working memory.
 
-The regex dialect is POSIX Extended Regular Expressions (ERE), the same
-dialect used by `grep -E` on Unix systems. This means character classes like
-`[A-Z]`, quantifiers `+`, `*`, `?`, alternation with `|`, and grouping with
-`()` all work as expected. Backreferences in replacement strings (`\\1`,
-`\\2`) refer to captured groups. Perl-specific extensions like lookaheads,
-lookbehinds, and non-greedy quantifiers (`*?`) are not supported; this is a
-deliberate constraint that keeps the regex engine simple and predictable.
+The dialect is POSIX Extended Regular Expressions as base R's default engine
+reads them: character classes like `[A-Z]` and `[[:alpha:]]`, the quantifiers
+`+`, `*`, `?` and `{m,n}` with their non-greedy forms (`*?`, `+?`),
+alternation with `|`, grouping with `()` and `(?:)`, the escapes `\\w`,
+`\\d`, `\\s`, `\\b`, `\\<` and `\\>`, and back-references `\\1` to `\\9` in
+the pattern and in the replacement string. A leading `(?i)` or
+`ignore.case = TRUE` ignores case. A character is one Unicode code point: `.`
+and a bracket expression match a whole character, also an accented letter or
+a CJK ideograph, and the classes and case-insensitive matching know letters
+outside ASCII. Perl extensions such as lookahead and lookbehind are not
+supported, and `perl = TRUE` is an error.
+
+The match is the leftmost one and, among those, the longest, as POSIX
+specifies: `sub("a|ab", "#", "abc")` gives `"#c"`. A pattern that contains a
+non-greedy quantifier is matched as Perl would match it instead, taking the
+first alternative that leads to a match. The search runs in time proportional
+to the length of the text for any pattern without a back-reference, so no
+pattern can make it explode on a long string. Two things differ from base R:
+`\\b` holds only at a real word boundary (base R's `gsub("\\b", "-", x)` puts
+a hyphen between all characters), and where a pattern can split its match
+between groups in several ways, the groups are filled as a backtracking
+matcher would fill them.
 
 ### Regex filtering with grepl
 
@@ -361,7 +371,7 @@ taxonomy.
 
 ### Regex replacement with gsub
 
-`gsub()` with `fixed = FALSE` supports POSIX regex in the pattern and
+`gsub()` supports regular expressions in the pattern and
 backreferences in the replacement string. Backreferences `\\1`, `\\2`, etc.
 refer to captured groups in the pattern.
 
@@ -823,10 +833,10 @@ String operations in vectra fall into three performance tiers. Understanding
 which tier an operation belongs to helps predict where the bottleneck will be
 in a pipeline.
 
-### Tier 1: byte-level operations (essentially free)
+### Tier 1: single-pass operations (essentially free)
 
 `toupper`, `tolower`, `trimws`, `nchar`, `substr`, `startsWith`, `endsWith`,
-and `paste`/`paste0` all operate on raw bytes with O(n) single-pass
+and `paste`/`paste0` all read each string once with O(n) single-pass
 algorithms. Their cost is negligible compared to disk I/O. On a modern SSD,
 reading a 100 MB string column takes roughly 50 ms; applying `tolower` to it
 adds less than 1 ms, so in practice these operations contribute negligible
@@ -834,19 +844,19 @@ overhead compared to the I/O cost of reading the data from disk.
 
 ### Tier 2: pattern matching (depends on pattern complexity)
 
-`grepl`, `gsub`, `sub`, and `str_extract` compile a POSIX regex (or set up a
+`grepl`, `gsub`, `sub`, and `str_extract` compile the pattern (or set up a
 fixed-string scanner) and apply it to every row. Fixed-string matching
-(`fixed = TRUE`) is in tier 1 territory. Regex matching cost depends on the
-pattern: a simple alternation like `^(A|B|C)$` is nearly as fast as fixed,
-while a pattern with nested quantifiers like `(.+?)*` can be exponentially
-slow on pathological inputs. For batches larger than 1000 rows, the engine
-distributes the matching loop across OpenMP threads with per-thread regex
-compilation, so doubling the available cores roughly halves the wall time.
+(`fixed = TRUE`) is in tier 1 territory, and so is a regular expression that
+is a plain string. Regex matching cost grows with the size of the pattern and
+linearly with the length of the text; a pattern with nested quantifiers like
+`(.+)*` stays linear too. A pattern with a back-reference can take longer.
+For batches larger than 1000 rows, `grepl()` distributes the matching loop
+across OpenMP threads, so doubling the available cores roughly halves the
+wall time.
 
-The practical advice: use `fixed = TRUE` (or omit the parameter, since it
-defaults to `TRUE`) whenever the pattern is a literal string. Reserve
-`fixed = FALSE` for cases where you genuinely need regex features like
-character classes, alternations, or capture groups.
+The practical advice: pass `fixed = TRUE` whenever the pattern is a literal
+string that contains characters with a special meaning in a regular
+expression (`.`, `(`, `[`, `*`, `+`, `?`, `|`, `^`, `$`, `\\`).
 
 ### Tier 3: fuzzy distance computation (CPU-bound)
 
@@ -922,14 +932,16 @@ for your specific data.
 
 ### Handling encoding issues
 
-vectra operates on raw bytes and assumes UTF-8 encoding. If your input data
-is Latin-1 or another encoding, convert it to UTF-8 before writing to `.vtr`
-format. In R, `iconv(x, from = "latin1", to = "UTF-8")` handles this. Once
-the data is in UTF-8, all string operations work correctly on ASCII characters
-and pass through multi-byte sequences without corruption, though the distance
-metrics count bytes rather than Unicode code points for multi-byte characters.
+vectra assumes UTF-8 encoding. If your input data is Latin-1 or another
+encoding, convert it to UTF-8 before writing to `.vtr` format. In R,
+`iconv(x, from = "latin1", to = "UTF-8")` handles this. Once the data is in
+UTF-8, `nchar()`, `substr()`, case conversion and the regex functions work on
+characters. A byte that is not valid UTF-8 counts as one character of its own
+and is passed through unchanged. The distance metrics (`levenshtein()`,
+`dl_dist()`, `jaro_winkler()`) are the exception: they count bytes rather
+than Unicode code points.
 
-This byte-level behaviour has a practical implication for distance
+This has a practical implication for distance
 computation: if your strings contain accented characters encoded as multi-byte
 UTF-8 sequences (e.g., "u" + combining accent), the edit distance between
 "u" and "ü" will be larger than 1 because the engine sees multiple bytes

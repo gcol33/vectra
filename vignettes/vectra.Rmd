@@ -384,7 +384,7 @@ tbl(fs) |>
   collect()
 ```
 
-`grepl()` tests for pattern matches. The default is fixed matching (literal substring search), which is the fastest path and uses a simple `strstr()` internally. Pass `fixed = FALSE` for POSIX regex, which compiles the pattern once per batch and applies it element-wise. On columns with more than 1000 rows, regex `grepl` is OpenMP-parallelized with per-thread regex compilation for thread safety.
+`grepl()` tests for pattern matches. As in base R the pattern is a regular expression by default; it is compiled once per batch and applied element-wise, and a pattern without special characters is found with a plain substring search. Pass `fixed = TRUE` to take every character of the pattern literally. On columns with more than 1000 rows, `grepl` runs on several threads with OpenMP.
 
 ```{r string-grepl}
 tbl(fs) |>
@@ -393,7 +393,7 @@ tbl(fs) |>
   collect()
 ```
 
-`gsub()` and `sub()` perform string replacement. `gsub()` replaces all occurrences of the pattern; `sub()` replaces only the first. Like `grepl()`, the default is fixed matching. Pass `fixed = FALSE` for regex with full backreference support. In regex mode, the replacement string can reference capture groups with `\\1`, `\\2`, and so on, following the POSIX extended regex specification.
+`gsub()` and `sub()` perform string replacement. `gsub()` replaces all occurrences of the pattern; `sub()` replaces only the first. Like `grepl()`, the pattern is a regular expression unless `fixed = TRUE`. The replacement string can then reference capture groups with `\\1`, `\\2`, and so on. A regex `.` or bracket expression matches one whole character, also outside ASCII.
 
 ```{r string-gsub}
 tbl(fs) |>
