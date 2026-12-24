@@ -26,6 +26,7 @@ typedef enum {
     EXPR_TOUPPER,    /* toupper(x) -> string */
     EXPR_TRIMWS,     /* trimws(x) -> string */
     EXPR_IN,         /* x %in% c(...) -> bool */
+    EXPR_LEVEL_RANK, /* position of a factor column's value among its levels -> int64 */
     EXPR_PASTE0,     /* paste0(a, b) -> string */
     EXPR_STARTSWITH, /* startsWith(x, prefix) -> bool */
     EXPR_ENDSWITH,   /* endsWith(x, suffix) -> bool */
@@ -93,7 +94,8 @@ struct VecExpr {
     int math_fn;   /* index into the arity's table, from vec_math_lookup() */
     /* unary uses operand, binary uses left + right */
 
-    /* EXPR_IN */
+    /* EXPR_IN; EXPR_LEVEL_RANK keeps the levels in set_str (byte order) and
+       the position of each in set_i64 */
     int64_t  n_set;
     VecType  set_type;   /* comparison type: VEC_DOUBLE, VEC_INT64, or VEC_STRING */
     int      set_has_na; /* 1 = the set contained NA (so NA %in% set is TRUE) */

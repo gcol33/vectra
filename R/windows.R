@@ -9,6 +9,10 @@
               "ntile", "percent_rank", "cume_dist", "n",
               "roll_sum", "roll_mean", "roll_min", "roll_max", "roll_n")
 
+# Window spec kinds that order the rows by their input column
+.win_rank_kinds <- c("row_number", "rank", "avg_rank", "dense_rank",
+                     "percent_rank", "cume_dist")
+
 # Convert a time-window string ("1 hour", "15 min") to seconds. Rolling
 # windows must be fixed-width; calendar units (month/quarter/year) vary in
 # length and are rejected.
@@ -221,7 +225,15 @@ split_window_exprs <- function(dots) {
 # Create a window node from a vectra_node and window specs
 create_window_node <- function(.data, win_specs) {
   key_names <- if (!is.null(.data$.groups)) .data$.groups else character(0)
-  new_xptr <- .Call(C_window_node, .data$.node, key_names, win_specs)
+  # A ranking orders its column, so a factor is ranked by its level order.
+  ranks <- vapply(win_specs, function(s)
+    s$kind %in% .win_rank_kinds && !is.null(s$col), logical(1))
+  key <- .order_keys(.data$.node,
+                     vapply(win_specs[ranks], function(s) s$col, character(1)))
+  win_specs[ranks] <- Map(function(s, col) { s$col <- col; s },
+                          win_specs[ranks], key$cols)
+  new_xptr <- .Call(C_window_node, key$node, key_names, win_specs)
+  new_xptr <- .drop_order_keys(new_xptr, key)
   .derive_node(.data, new_xptr, groups = .data$.groups)
 }
 

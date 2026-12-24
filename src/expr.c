@@ -220,6 +220,7 @@ VecArray *vec_expr_eval(const VecExpr *expr, const VecBatch *batch) {
     case EXPR_NCHAR:
     case EXPR_SUBSTR:
     case EXPR_GREPL:
+    case EXPR_LEVEL_RANK:
     case EXPR_TOLOWER:
     case EXPR_TOUPPER:
     case EXPR_TRIMWS:

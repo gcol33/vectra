@@ -12,7 +12,8 @@
 #' Uses an external merge sort bounded by the memory budget ([vectra_mem()]).
 #' When data exceeds it, sorted runs are spilled to temporary `.vtr` files and
 #' merged via a k-way min-heap. `NA`s sort last, in ascending and descending
-#' order alike.
+#' order alike. A factor column sorts by the order of its levels, a character
+#' column by its bytes.
 #'
 #' This is a materializing operation.
 #'
@@ -74,7 +75,36 @@ arrange.vectra_node <- function(.data, ...) {
 # Single R entry point for every sort node: threads the resolved memory budget
 # (the external-sort spill threshold) so all sorts share one source of truth.
 .sort_node <- function(node, col_names, desc, mem = vectra_mem()) {
-  .Call(C_sort_node, node, col_names, desc, as.numeric(mem))
+  key <- .order_keys(node, col_names)
+  out <- .Call(C_sort_node, key$node, key$cols, desc, as.numeric(mem))
+  .drop_order_keys(out, key)
+}
+
+# Columns to order by in place of `cols`. The engine stores a factor as its
+# labels, which it would order alphabetically; R orders a factor by its levels.
+# Each factor among `cols` gets a hidden column holding the position of its
+# value in the level list, and that column takes its place as the sort key.
+# Works on the external pointer. Returns the node to order, the key column
+# names, and the hidden columns' names (NULL when there are none).
+.order_keys <- function(xptr, cols) {
+  schema <- .Call(C_node_schema, xptr)
+  factors <- intersect(cols, schema$name[!is.na(schema$annotation) &
+                                         startsWith(schema$annotation, "factor")])
+  if (length(factors) == 0L) return(list(node = xptr, cols = cols, hidden = NULL))
+  hidden <- sprintf(".__level_%s__", factors)
+  exprs <- c(vector("list", length(schema$name)),
+             lapply(factors, function(f) list(kind = "level_rank", name = f)))
+  at <- match(cols, factors)
+  cols[!is.na(at)] <- hidden[at[!is.na(at)]]
+  list(node = .Call(C_project_node, xptr, c(schema$name, hidden), exprs),
+       cols = cols, hidden = hidden)
+}
+
+# Remove the hidden columns .order_keys() added from the ordered node.
+.drop_order_keys <- function(xptr, key) {
+  if (is.null(key$hidden)) return(xptr)
+  keep <- setdiff(.Call(C_node_schema, xptr)$name, key$hidden)
+  .Call(C_project_node, xptr, keep, vector("list", length(keep)))
 }
 
 #' Mark a column for descending sort order

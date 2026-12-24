@@ -326,9 +326,11 @@ a boolean column based on the validity bitmap.
 
 - `filter()`, `select()`, `mutate()`, `rename()`, `relocate()`: preserve input
   order
-- `arrange()`: produces a total order (stable sort)
+- `arrange()`: produces a total order (stable sort); a factor column is ordered
+  by its levels, a character column by its bytes, and `NA`s come last
 
-- `group_by() |> summarise()`: groups come out sorted by key, with `NA` keys
+- `group_by() |> summarise()`: groups come out sorted by key (a factor by its
+  levels), with `NA` keys
   last, whether or not the aggregation spilled
 - `distinct()`: sorted by the distinct columns, `NA` last (it runs through the
   same aggregation)

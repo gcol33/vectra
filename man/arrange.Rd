@@ -21,7 +21,8 @@ Sort rows by column values
 Uses an external merge sort bounded by the memory budget (\code{\link[=vectra_mem]{vectra_mem()}}).
 When data exceeds it, sorted runs are spilled to temporary \code{.vtr} files and
 merged via a k-way min-heap. \code{NA}s sort last, in ascending and descending
-order alike.
+order alike. A factor column sorts by the order of its levels, a character
+column by its bytes.
 
 This is a materializing operation.
 }

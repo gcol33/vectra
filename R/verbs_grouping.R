@@ -4,8 +4,19 @@
 # Build the group-by + aggregate node. The memory budget is the single
 # vectra_mem() knob: it is both the external sort's spill threshold and the
 # per-group spill threshold for holistic aggregates (median, n_distinct).
+#
+# Groups come out sorted by key. The node orders a factor key by its labels, so
+# a grouping with a factor among its keys is put into level order afterwards.
 .group_agg_node <- function(node, key_names, agg_specs, mem = vectra_mem()) {
-  .Call(C_group_agg_node, node, key_names, agg_specs, as.numeric(mem))
+  out <- .Call(C_group_agg_node, node, key_names, agg_specs, as.numeric(mem))
+
+  key <- .order_keys(out, key_names)
+  if (!is.null(key$hidden))
+    out <- .drop_order_keys(
+      .Call(C_sort_node, key$node, key$cols, logical(length(key$cols)),
+            as.numeric(mem)), key)
+
+  out
 }
 
 #' Group a vectra query by columns

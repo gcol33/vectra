@@ -21,6 +21,14 @@ VecSchema vec_schema_copy(const VecSchema *src);
 void vec_schema_inherit_annotation(VecSchema *dst, int dst_i,
                                    const VecSchema *src, int src_i);
 
+/* 1 when an annotation marks a factor ("factor|lev1|lev2|..."). */
+int vec_annotation_is_factor(const char *ann);
+
+/* Step through the levels of a factor annotation: *pos starts at the
+   annotation itself. Returns the next level (not NUL-terminated, length in
+   *len) and moves *pos past it, or NULL after the last one. */
+const char *vec_factor_next_level(const char **pos, int64_t *len);
+
 /* Find column index by name, returns -1 if not found */
 int vec_schema_find_col(const VecSchema *schema, const char *name);
 

@@ -399,8 +399,10 @@ slice_tail.vectra_node <- function(.data, n = 1L) {
 .grouped_slice_topn <- function(.data, order_col, n, with_ties, desc) {
   if (n == 1L && !with_ties) {
     keys <- .data$.groups
-    new_xptr <- .Call(C_group_topn_node, .data$.node, keys, order_col, desc,
+    key <- .order_keys(.data$.node, order_col)
+    new_xptr <- .Call(C_group_topn_node, key$node, keys, key$cols, desc,
                       as.numeric(vectra_mem()))
+    new_xptr <- .drop_order_keys(new_xptr, key)
     return(.derive_node(.data, new_xptr, groups = .data$.groups))
   }
   schema <- .Call(C_node_schema, .data$.node)
@@ -416,6 +418,14 @@ slice_tail.vectra_node <- function(.data, n = 1L) {
   proj <- .Call(C_project_node, filt, orig_names,
                 vector("list", length(orig_names)))
   .derive_node(.data, proj, groups = .data$.groups)
+}
+
+# The n rows with the smallest (desc = FALSE) or largest (desc = TRUE)
+# order_col of an ungrouped input, ties cut.
+.topn <- function(.data, order_col, n, desc) {
+  key <- .order_keys(.data$.node, order_col)
+  new_xptr <- .Call(C_topn_node, key$node, key$cols, desc, as.double(n))
+  .derive_node(.data, .drop_order_keys(new_xptr, key), groups = NULL)
 }
 
 # The column slice_min()/slice_max() order by: a bare, injected or
@@ -444,9 +454,7 @@ slice_min.vectra_node <- function(.data, order_by, n = 1L, with_ties = TRUE) {
   if (!is.null(.data$.groups) && length(.data$.groups) > 0)
     return(.grouped_slice_topn(.data, order_col, n, with_ties, desc = FALSE))
   if (!with_ties) {
-    new_xptr <- .Call(C_topn_node, .data$.node, order_col, FALSE,
-                      as.double(n))
-    return(.derive_node(.data, new_xptr, groups = NULL))
+    return(.topn(.data, order_col, n, desc = FALSE))
   }
   # with_ties = TRUE: collect all data, sort, find the nth value, keep all
   # rows that tie with it. Must collect first because C nodes are single-use.
@@ -485,9 +493,7 @@ slice_max.vectra_node <- function(.data, order_by, n = 1L, with_ties = TRUE) {
   if (!is.null(.data$.groups) && length(.data$.groups) > 0)
     return(.grouped_slice_topn(.data, order_col, n, with_ties, desc = TRUE))
   if (!with_ties) {
-    new_xptr <- .Call(C_topn_node, .data$.node, order_col, TRUE,
-                      as.double(n))
-    return(.derive_node(.data, new_xptr, groups = NULL))
+    return(.topn(.data, order_col, n, desc = TRUE))
   }
   df <- collect(.data, sf = FALSE)
   if (nrow(df) == 0) return(df)

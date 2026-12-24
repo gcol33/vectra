@@ -114,7 +114,7 @@ void concat_bind_schema(ConcatNode *cn) {
            from. It holds for the combined column only when every input has
            the same levels; otherwise the column stays a string column. */
         int holds = 1;
-        if (strncmp(ann, "factor", 6) == 0) {
+        if (vec_annotation_is_factor(ann)) {
             for (int i = 1; i < cn->n_children && holds; i++) {
                 const VecSchema *cs = &cn->children[i]->output_schema;
                 int j = vec_schema_find_col(cs, first->col_names[src[c]]);

@@ -155,6 +155,19 @@ void vec_schema_append_col(VecSchema *s, const char *name, VecType type) {
     s->n_cols = (int)n;
 }
 
+int vec_annotation_is_factor(const char *ann) {
+    return ann && strncmp(ann, "factor", 6) == 0;
+}
+
+const char *vec_factor_next_level(const char **pos, int64_t *len) {
+    const char *p = *pos + strcspn(*pos, "|");
+    if (*p != '|') return NULL;
+    p++;
+    *len = (int64_t)strcspn(p, "|");
+    *pos = p + *len;
+    return p;
+}
+
 int vec_schema_find_col(const VecSchema *schema, const char *name) {
     for (int i = 0; i < schema->n_cols; i++) {
         if (strcmp(schema->col_names[i], name) == 0)

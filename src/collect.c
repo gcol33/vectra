@@ -4,6 +4,7 @@
 #include "scan.h"
 #include "builder.h"
 #include "array.h"
+#include "schema.h"
 #include "batch.h"
 #include "error.h"
 #include <stdlib.h>
@@ -167,21 +168,18 @@ static SEXP apply_annotation(SEXP col, const char *ann) {
         UNPROTECT(1);
         return col;
     }
-    if (strncmp(ann, "factor", 6) == 0) {
+    if (vec_annotation_is_factor(ann)) {
         /* "factor|lev1|lev2|..." -> convert string column to factor */
         R_xlen_t n = XLENGTH(col);
         /* Parse levels */
         int n_levels = 0;
-        const char *p = ann + 6;
-        while (*p == '|') { n_levels++; p++; while (*p && *p != '|') p++; }
+        int64_t len;
+        const char *lev, *pos = ann;
+        while (vec_factor_next_level(&pos, &len)) n_levels++;
         SEXP levels = PROTECT(Rf_allocVector(STRSXP, n_levels));
-        p = ann + 6;
-        for (int i = 0; i < n_levels; i++) {
-            p++; /* skip '|' */
-            const char *start = p;
-            while (*p && *p != '|') p++;
-            SET_STRING_ELT(levels, i, Rf_mkCharLen(start, (int)(p - start)));
-        }
+        pos = ann;
+        for (int i = 0; (lev = vec_factor_next_level(&pos, &len)) != NULL; i++)
+            SET_STRING_ELT(levels, i, Rf_mkCharLen(lev, (int)len));
         /* Convert strings to integer codes */
         SEXP icol = PROTECT(Rf_allocVector(INTSXP, n));
         int *ip = INTEGER(icol);
