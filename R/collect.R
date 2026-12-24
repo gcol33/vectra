@@ -64,7 +64,9 @@ collect.vectra_node <- function(x, sf = TRUE, geom = NULL, crs = NULL, ...) {
 # opens with a byte-order byte and a four-byte geometry type word (1-7, no Z/M
 # or SRID flag bits): "01" then "0t000000" little-endian, "00" then "0000000t"
 # big-endian. Every non-NA value among the first few must match and be an
-# even-length hex string. The column named "geometry" wins a tie.
+# even-length hex string. The column named "geometry" wins a tie. Hex is ASCII,
+# so the test reads bytes, which also holds for a value that is not valid in
+# the session encoding.
 .find_wkb_column <- function(df, sample_n = 16L) {
   pat <- "^(010[1-7]000000|0{9}[1-7])[0-9a-fA-F]*$"
   hit <- character(0)
@@ -72,7 +74,8 @@ collect.vectra_node <- function(x, sf = TRUE, geom = NULL, crs = NULL, ...) {
     v <- df[[nm]]
     if (!is.character(v)) next
     v <- utils::head(v[!is.na(v)], sample_n)
-    if (length(v) && all(nchar(v) %% 2L == 0L & grepl(pat, v)))
+    if (length(v) && all(nchar(v, type = "bytes") %% 2L == 0L &
+                         grepl(pat, v, useBytes = TRUE)))
       hit <- c(hit, nm)
   }
   if (!length(hit)) return(NULL)
