@@ -9,12 +9,14 @@
 \arguments{
 \item{x}{A \code{vectra_node} object.}
 
-\item{n}{Number of rows to return.}
+\item{n}{Number of rows to return. A negative \code{n} returns all but the last
+\code{-n} rows, as \code{\link[utils:head]{utils::head()}} does for a data.frame; that reads the whole
+input, where a positive \code{n} stops after \code{n} rows.}
 
 \item{...}{Ignored.}
 }
 \value{
-A data.frame with the first \code{n} rows.
+A data.frame with the first \code{n} rows, or all but the last \code{-n}.
 }
 \description{
 Limit results to first n rows

@@ -386,6 +386,17 @@ test_that("relocate accepts an anchor that is among the moved columns", {
                ".after selects no column")
 })
 
+test_that("head() with a negative n drops rows from the end, as base R does", {
+  df <- data.frame(x = 1:5, f = factor(letters[1:5]))
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  for (n in c(-7, -5, -2, -1, 0, 2, 9, Inf))
+    expect_equal(head(tbl(f), n), head(collect(tbl(f)), n), info = n)
+  expect_error(head(tbl(f), NA_integer_), "single number")
+  expect_error(head(tbl(f), c(1, 2)), "single number")
+})
+
 test_that("reframe() of a grouped input without rows keeps the output columns", {
   df <- data.frame(g = factor(c("a", "b")), x = c(1.5, 2), s = c("u", "v"))
   f <- tempfile(fileext = ".vtr")

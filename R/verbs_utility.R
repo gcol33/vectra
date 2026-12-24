@@ -282,14 +282,20 @@ pull.vectra_node <- function(.data, var = -1) {
 #' Limit results to first n rows
 #'
 #' @param x A `vectra_node` object.
-#' @param n Number of rows to return.
+#' @param n Number of rows to return. A negative `n` returns all but the last
+#'   `-n` rows, as [utils::head()] does for a data.frame; that reads the whole
+#'   input, where a positive `n` stops after `n` rows.
 #' @param ... Ignored.
 #'
-#' @return A data.frame with the first `n` rows.
+#' @return A data.frame with the first `n` rows, or all but the last `-n`.
 #'
 #' @importFrom utils head
 #' @export
 head.vectra_node <- function(x, n = 6L, ...) {
+  if (!is.numeric(n) || length(n) != 1L || is.na(n))
+    stop(sprintf("n must be a single number, got %s", deparse1(n)))
+  if (n < 0 || is.infinite(n))
+    return(head(collect(x), n))
   new_xptr <- .Call(C_limit_node, x$.node, as.double(n))
   node <- .derive_node(x, new_xptr, groups = NULL)
   collect(node)
