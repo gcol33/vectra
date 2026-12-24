@@ -71,6 +71,37 @@ VecSchema vec_schema_copy(const VecSchema *src) {
     return s;
 }
 
+/* A schema of n columns with no names, types or annotations set yet. */
+static VecSchema schema_alloc(int n) {
+    VecSchema s;
+    s.n_cols          = n;
+    s.col_names       = (char **)calloc((size_t)(n > 0 ? n : 1), sizeof(char *));
+    s.col_types       = (VecType *)calloc((size_t)(n > 0 ? n : 1), sizeof(VecType));
+    s.col_annotations = (char **)calloc((size_t)(n > 0 ? n : 1), sizeof(char *));
+    if (!s.col_names || !s.col_types || !s.col_annotations) {
+        free(s.col_names); free(s.col_types); free(s.col_annotations);
+        vectra_error("failed to allocate schema");
+    }
+    return s;
+}
+
+/* Fill column i of s from column si of src, under `name` with `suffix`
+   appended (suffix may be NULL). */
+static void schema_put(VecSchema *s, int i, const VecSchema *src, int si,
+                       const char *name, const char *suffix) {
+    size_t nlen = strlen(name), slen = suffix ? strlen(suffix) : 0;
+    s->col_names[i] = (char *)malloc(nlen + slen + 1);
+    if (!s->col_names[i]) {
+        vec_schema_free(s);
+        vectra_error("failed to allocate schema column name");
+    }
+    memcpy(s->col_names[i], name, nlen);
+    if (slen) memcpy(s->col_names[i] + nlen, suffix, slen);
+    s->col_names[i][nlen + slen] = '\0';
+    s->col_types[i] = src->col_types[si];
+    schema_copy_annotation(s->col_annotations, i, src->col_annotations, si);
+}
+
 VecSchema vec_schema_concat(const VecSchema *a, const VecSchema *b) {
     if (!a || !b) vectra_error("vec_schema_concat: NULL schema");
 
@@ -87,32 +118,41 @@ VecSchema vec_schema_concat(const VecSchema *a, const VecSchema *b) {
         }
     }
 
-    int n = a->n_cols + b->n_cols;
-    VecSchema s;
-    s.n_cols          = n;
-    s.col_names       = (char **)calloc((size_t)n, sizeof(char *));
-    s.col_types       = (VecType *)calloc((size_t)n, sizeof(VecType));
-    s.col_annotations = (char **)calloc((size_t)n, sizeof(char *));
-    if ((!s.col_names || !s.col_types || !s.col_annotations) && n > 0) {
-        free(s.col_names); free(s.col_types); free(s.col_annotations);
-        vectra_error("failed to allocate schema");
-    }
+    VecSchema s = schema_alloc(a->n_cols + b->n_cols);
+    for (int i = 0; i < a->n_cols; i++)
+        schema_put(&s, i, a, i, a->col_names[i], NULL);
+    for (int j = 0; j < b->n_cols; j++)
+        schema_put(&s, a->n_cols + j, b, j, b->col_names[j], NULL);
+    return s;
+}
 
-    for (int i = 0; i < n; i++) {
-        const VecSchema *src = (i < a->n_cols) ? a : b;
-        int si = (i < a->n_cols) ? i : i - a->n_cols;
-
-        size_t len = strlen(src->col_names[si]) + 1;
-        s.col_names[i] = (char *)malloc(len);
-        if (!s.col_names[i]) {
-            vec_schema_free(&s);
-            vectra_error("failed to allocate schema column name");
-        }
-        memcpy(s.col_names[i], src->col_names[si], len);
-        s.col_types[i] = src->col_types[si];
-        schema_copy_annotation(s.col_annotations, i, src->col_annotations, si);
+VecSchema vec_schema_concat_suffixed(const VecSchema *a, const VecSchema *b,
+                                     const char *suffix_b) {
+    VecSchema s = schema_alloc(a->n_cols + b->n_cols);
+    for (int i = 0; i < a->n_cols; i++)
+        schema_put(&s, i, a, i, a->col_names[i], NULL);
+    for (int j = 0; j < b->n_cols; j++) {
+        int collides = vec_schema_find_col(a, b->col_names[j]) >= 0;
+        schema_put(&s, a->n_cols + j, b, j, b->col_names[j],
+                   collides ? suffix_b : NULL);
     }
     return s;
+}
+
+void vec_schema_append_col(VecSchema *s, const char *name, VecType type) {
+    size_t n = (size_t)s->n_cols + 1;
+    char   **names = (char **)realloc(s->col_names, n * sizeof(char *));
+    if (names) s->col_names = names;
+    VecType *types = (VecType *)realloc(s->col_types, n * sizeof(VecType));
+    if (types) s->col_types = types;
+    char   **anns  = (char **)realloc(s->col_annotations, n * sizeof(char *));
+    if (anns) s->col_annotations = anns;
+    if (!names || !types || !anns)
+        vectra_error("failed to allocate schema");
+    s->col_names[n - 1]       = vec_strdup(name);
+    s->col_types[n - 1]       = type;
+    s->col_annotations[n - 1] = NULL;
+    s->n_cols = (int)n;
 }
 
 int vec_schema_find_col(const VecSchema *schema, const char *name) {

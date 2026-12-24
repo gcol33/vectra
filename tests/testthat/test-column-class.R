@@ -142,3 +142,91 @@ test_that("a query written to .vtr stores the classes of its columns", {
   write_vtr(select(tbl(f), d, f), out)
   expect_identical(collect(tbl(out)), df[c("d", "f")])
 })
+
+test_that("fuzzy_join and interval_join keep the classes of both sides", {
+  x <- data.frame(
+    name = c("alpha", "beta", "gamma"),
+    d = as.Date(c("2020-02-29", "1969-12-31", NA)),
+    t = as.POSIXct(c("2020-02-29 23:59:59", "1969-12-31 23:59:59", NA),
+                   tz = "UTC"),
+    f = factor(c("u", "v", "u"), levels = c("v", "u", "w")),
+    s = c(1, 5, 10), e = c(4, 8, 12)
+  )
+  y <- data.frame(
+    name2 = c("alpha", "betta"),
+    d = as.Date(c("2001-01-01", "2002-02-02")),
+    g = factor(c("p", "q")),
+    s2 = c(0, 6), e2 = c(2, 7)
+  )
+  fx <- write_class_df(x)
+  on.exit(unlink(fx), add = TRUE)
+  fy <- write_class_df(y)
+  on.exit(unlink(fy), add = TRUE)
+
+  fz <- collect(fuzzy_join(tbl(fx), tbl(fy), by = c(name = "name2")))
+  fz <- fz[order(fz$name), ]
+  expect_identical(fz$d, x$d[1:2])
+  expect_identical(fz$t, x$t[1:2])
+  expect_identical(fz$f, x$f[1:2])
+  expect_identical(fz$d.y, y$d)
+  expect_identical(fz$g, y$g)
+  expect_type(fz$fuzzy_dist, "double")
+  expect_null(attr(fz$fuzzy_dist, "class"))
+
+  iv <- collect(interval_join(tbl(fx), tbl(fy), start = c(s = "s2"),
+                              end = c(e = "e2"), type = "left"))
+  iv <- iv[order(iv$s), ]
+  expect_identical(iv$d, x$d)
+  expect_identical(iv$t, x$t)
+  expect_identical(iv$f, x$f)
+  expect_identical(iv$d.y, as.Date(c("2001-01-01", "2002-02-02", NA)))
+  expect_identical(iv$g, factor(c("p", "q", NA)))
+})
+
+test_that("kmer keeps the classes of its by columns", {
+  sq <- data.frame(
+    grp = factor(c("g1", "g2"), levels = c("g2", "g1")),
+    day = as.Date(c("2020-01-01", "2020-01-02")),
+    seq = c("ACGTACGT", "GGGTTT")
+  )
+  f <- write_class_df(sq)
+  on.exit(unlink(f), add = TRUE)
+  r <- collect(kmer(tbl(f), seq, k = 3, by = c("grp", "day")))
+  expect_identical(levels(r$grp), c("g2", "g1"))
+  expect_setequal(as.character(r$grp), c("g1", "g2"))
+  expect_s3_class(r$day, "Date")
+  expect_identical(sort(unique(r$day)), sq$day)
+})
+
+test_that("spatial_join keeps the classes of the streamed and the resident side", {
+  skip_if_not_installed("sf")
+  pts <- data.frame(
+    x = c(0.5, 1.5, 5), y = c(0.5, 0.5, 5),
+    d = as.Date(c("2020-01-01", "2020-01-02", "2020-01-03")),
+    f = factor(c("a", "b", "a"))
+  )
+  fp <- write_class_df(pts)
+  on.exit(unlink(fp), add = TRUE)
+  sq1 <- sf::st_polygon(list(rbind(c(0, 0), c(1, 0), c(1, 1), c(0, 1), c(0, 0))))
+  sq2 <- sf::st_polygon(list(rbind(c(1, 0), c(2, 0), c(2, 1), c(1, 1), c(1, 0))))
+  polys <- sf::st_sf(
+    pd = as.Date(c("1999-01-01", "1999-01-02")),
+    pf = factor(c("p", "q")),
+    pt = as.POSIXct(c(1e9, 1e9 + 1), origin = "1970-01-01", tz = "UTC"),
+    geometry = sf::st_sfc(sq1, sq2)
+  )
+  expected <- cbind(pts, data.frame(
+    pd = as.Date(c("1999-01-01", "1999-01-02", NA)),
+    pf = factor(c("p", "q", NA)),
+    pt = as.POSIXct(c(1e9, 1e9 + 1, NA), origin = "1970-01-01", tz = "UTC")
+  ))
+
+  native <- collect(spatial_join(tbl(fp), polys, coords = c("x", "y"),
+                                 keep_geom = FALSE))
+  expect_identical(native[order(native$x), ], expected)
+
+  # st_disjoint has no native path: the join runs through sf batch by batch
+  streamed <- collect(spatial_join(tbl(fp), polys, join = sf::st_disjoint,
+                                   coords = c("x", "y"), keep_geom = FALSE))
+  expect_identical(lapply(streamed, class), lapply(expected, class))
+})

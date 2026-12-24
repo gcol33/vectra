@@ -330,6 +330,11 @@ KmerNode *kmer_node_create(VecNode *child, const char *seq_col,
     out_types[n_keys + 1] = VEC_INT64;
 
     kn->base.output_schema = vec_schema_create(n_out, out_names, out_types);
+    for (int i = 0; i < n_keys; i++) {
+        int idx = vec_schema_find_col(cs, key_names[i]);
+        if (idx >= 0)
+            vec_schema_inherit_annotation(&kn->base.output_schema, i, cs, idx);
+    }
     free(out_names);
     free(out_types);
 

@@ -176,42 +176,10 @@ static int cursor_order(const IvCursor *a, const IvCursor *b) {
 /* ------------------------------------------------------------------ */
 
 static VecSchema build_output_schema(IntervalJoinNode *ij) {
-    const VecSchema *pschema = &ij->probe_node->output_schema;
-    const VecSchema *bschema = &ij->build_node->output_schema;
-
-    int total = pschema->n_cols + bschema->n_cols;
-    char   **names = (char **)malloc((size_t)total * sizeof(char *));
-    VecType *types = (VecType *)malloc((size_t)total * sizeof(VecType));
-    if (!names || !types) vectra_error("alloc failed for output schema");
-
-    int idx = 0;
-    for (int c = 0; c < pschema->n_cols; c++) {
-        names[idx] = strdup(pschema->col_names[c]);
-        types[idx] = pschema->col_types[c];
-        idx++;
-    }
-    for (int c = 0; c < bschema->n_cols; c++) {
-        const char *bname = bschema->col_names[c];
-        int collision = 0;
-        for (int pc = 0; pc < pschema->n_cols; pc++) {
-            if (strcmp(pschema->col_names[pc], bname) == 0) { collision = 1; break; }
-        }
-        if (collision && ij->suffix_y) {
-            size_t len = strlen(bname) + strlen(ij->suffix_y) + 1;
-            names[idx] = (char *)malloc(len);
-            snprintf(names[idx], len, "%s%s", bname, ij->suffix_y);
-        } else {
-            names[idx] = strdup(bname);
-        }
-        types[idx] = bschema->col_types[c];
-        idx++;
-    }
-
-    ij->out_ncols = idx;
-    VecSchema schema = vec_schema_create(idx, names, types);
-    for (int i = 0; i < idx; i++) free(names[i]);
-    free(names);
-    free(types);
+    VecSchema schema = vec_schema_concat_suffixed(&ij->probe_node->output_schema,
+                                                  &ij->build_node->output_schema,
+                                                  ij->suffix_y);
+    ij->out_ncols = schema.n_cols;
     return schema;
 }
 

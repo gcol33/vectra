@@ -132,14 +132,16 @@
 }
 
 # Coerce a data.frame's columns to types the .vtr writer accepts (int64 /
-# double / bool / string). sf attribute columns can arrive as factors, dates, or
-# units; those collapse to character. List columns other than the geometry we
-# already encoded are an error.
+# double / bool / string, and the Date, POSIXct and factor classes it stores as
+# annotated numbers and strings). A POSIXlt column becomes POSIXct. List columns
+# other than the geometry we already encoded are an error.
 .coerce_for_vtr <- function(df) {
   for (nm in names(df)) {
     col <- df[[nm]]
-    if (is.factor(col) || inherits(col, "Date") || inherits(col, "POSIXt")) {
-      df[[nm]] <- as.character(col)
+    if (is.factor(col) || inherits(col, "Date") || inherits(col, "POSIXct")) {
+      # stored with its class
+    } else if (inherits(col, "POSIXlt")) {
+      df[[nm]] <- as.POSIXct(col)
     } else if (is.integer(col) || is.double(col) ||
                is.logical(col) || is.character(col)) {
       # already writable

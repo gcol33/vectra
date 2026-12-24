@@ -349,45 +349,11 @@ static void fuzzy_match_batch_vs(FuzzyJoinNode *fj, VecBatch *batch,
 /* ------------------------------------------------------------------ */
 
 static VecSchema build_output_schema(FuzzyJoinNode *fj) {
-    const VecSchema *pschema = &fj->probe_node->output_schema;
-    const VecSchema *bschema = &fj->build_node->output_schema;
-
-    int total = pschema->n_cols + bschema->n_cols + 1;
-    char **names = (char **)malloc((size_t)total * sizeof(char *));
-    VecType *types = (VecType *)malloc((size_t)total * sizeof(VecType));
-    if (!names || !types) vectra_error("alloc failed for output schema");
-
-    int idx = 0;
-    for (int c = 0; c < pschema->n_cols; c++) {
-        names[idx] = strdup(pschema->col_names[c]);
-        types[idx] = pschema->col_types[c];
-        idx++;
-    }
-    for (int c = 0; c < bschema->n_cols; c++) {
-        const char *bname = bschema->col_names[c];
-        int collision = 0;
-        for (int pc = 0; pc < pschema->n_cols; pc++) {
-            if (strcmp(pschema->col_names[pc], bname) == 0) { collision = 1; break; }
-        }
-        if (collision && fj->suffix_y) {
-            size_t len = strlen(bname) + strlen(fj->suffix_y) + 1;
-            names[idx] = (char *)malloc(len);
-            snprintf(names[idx], len, "%s%s", bname, fj->suffix_y);
-        } else {
-            names[idx] = strdup(bname);
-        }
-        types[idx] = bschema->col_types[c];
-        idx++;
-    }
-    names[idx] = strdup("fuzzy_dist");
-    types[idx] = VEC_DOUBLE;
-    idx++;
-
-    fj->out_ncols = idx;
-    VecSchema schema = vec_schema_create(idx, names, types);
-    for (int i = 0; i < idx; i++) free(names[i]);
-    free(names);
-    free(types);
+    VecSchema schema = vec_schema_concat_suffixed(&fj->probe_node->output_schema,
+                                                  &fj->build_node->output_schema,
+                                                  fj->suffix_y);
+    vec_schema_append_col(&schema, "fuzzy_dist", VEC_DOUBLE);
+    fj->out_ncols = schema.n_cols;
     return schema;
 }
 

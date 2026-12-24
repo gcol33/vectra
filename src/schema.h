@@ -30,4 +30,13 @@ int vec_schema_find_col(const VecSchema *schema, const char *name);
    than something to disambiguate. */
 VecSchema vec_schema_concat(const VecSchema *a, const VecSchema *b);
 
+/* Deep copy of a's columns followed by b's, annotations kept: the output of a
+   join that emits every column of both sides. A b column whose name is also a
+   column of a has suffix_b appended to its name (NULL appends nothing). */
+VecSchema vec_schema_concat_suffixed(const VecSchema *a, const VecSchema *b,
+                                     const char *suffix_b);
+
+/* Append one column without annotation (a value the node computes). */
+void vec_schema_append_col(VecSchema *s, const char *name, VecType type);
+
 #endif /* VECTRA_SCHEMA_H */

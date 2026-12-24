@@ -364,6 +364,15 @@ SEXP C_spatial_join_node(SEXP node_xptr, SEXP wkb_list, SEXP right_df,
         vectra_error("spatial_join: out of memory");
     }
     sj->base.output_schema = vec_schema_create(n_out, names, types);
+    for (int c = 0; c < n_out; c++) {
+        if (out_side[c] == SJ_SRC_LEFT) {
+            vec_schema_inherit_annotation(&sj->base.output_schema, c,
+                                          cs, out_src[c]);
+        } else if (out_side[c] == SJ_SRC_RIGHT) {
+            sj->base.output_schema.col_annotations[c] =
+                r_col_annotation(VECTOR_ELT(right_df, out_src[c]));
+        }
+    }
     free(names); free(types);
     sj->out_side = out_side;
     sj->out_src = out_src;
