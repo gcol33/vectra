@@ -124,6 +124,9 @@ group_by.vectra_node <- function(.data, ..., .add = FALSE) {
 #' advantageous, it switches to a sort-based path that can spill to disk,
 #' keeping memory bounded regardless of group count.
 #'
+#' `any()` and `all()` return a logical column; `first()` and `last()` keep a
+#' string column as strings; the other aggregates return doubles.
+#'
 #' All aggregation functions accept `na.rm = TRUE` to skip NA values.
 #' Without `na.rm`, any NA in a group poisons the result (returns NA).
 #' R-matching edge cases: `sum(na.rm = TRUE)` on all-NA returns 0,

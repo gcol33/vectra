@@ -7,8 +7,8 @@ test_that("any aggregation works", {
   on.exit(unlink(f))
   write_vtr(df, f)
   result <- tbl(f) |> group_by(g) |> summarise(a = any(x)) |> collect()
-  expect_equal(result$a[result$g == "a"], 1)
-  expect_equal(result$a[result$g == "b"], 0)
+  expect_identical(result$a[result$g == "a"], TRUE)
+  expect_identical(result$a[result$g == "b"], FALSE)
 })
 
 test_that("all aggregation works", {
@@ -18,8 +18,34 @@ test_that("all aggregation works", {
   on.exit(unlink(f))
   write_vtr(df, f)
   result <- tbl(f) |> group_by(g) |> summarise(a = all(x)) |> collect()
-  expect_equal(result$a[result$g == "a"], 1)
-  expect_equal(result$a[result$g == "b"], 0)
+  expect_identical(result$a[result$g == "a"], TRUE)
+  expect_identical(result$a[result$g == "b"], FALSE)
+})
+
+test_that("any() and all() return logical columns, as in base R", {
+  df <- data.frame(g = c("a", "a", "b", "b", "c", "c"),
+                   x = c(TRUE, FALSE, FALSE, NA, TRUE, NA),
+                   n = c(0, 2, 0, 0, 1, NA))
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(df, f)
+  ref <- do.call(rbind, lapply(split(df, df$g), function(d)
+    data.frame(g = d$g[1], any_x = any(d$x), all_x = all(d$x),
+               any_n = any(d$n != 0), any_rm = any(d$x, na.rm = TRUE),
+               all_rm = all(d$x, na.rm = TRUE))))
+  rownames(ref) <- NULL
+  out <- tbl(f) |> group_by(g) |>
+    summarise(any_x = any(x), all_x = all(x), any_n = any(n != 0),
+              any_rm = any(x, na.rm = TRUE), all_rm = all(x, na.rm = TRUE)) |>
+    arrange(g) |> collect()
+  expect_identical(as.data.frame(out), ref)
+
+  whole <- tbl(f) |> summarise(a = any(x), b = all(x)) |> collect()
+  expect_identical(whole$a, TRUE)
+  expect_identical(whole$b, FALSE)
+
+  kept <- tbl(f) |> group_by(g) |> summarise(a = any(x)) |> filter(a) |> collect()
+  expect_identical(kept$g, c("a", "c"))
 })
 
 # --- median ---

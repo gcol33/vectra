@@ -30,6 +30,9 @@ Aggregation is hash-based by default. When the engine detects it is
 advantageous, it switches to a sort-based path that can spill to disk,
 keeping memory bounded regardless of group count.
 
+\code{any()} and \code{all()} return a logical column; \code{first()} and \code{last()} keep a
+string column as strings; the other aggregates return doubles.
+
 All aggregation functions accept \code{na.rm = TRUE} to skip NA values.
 Without \code{na.rm}, any NA in a group poisons the result (returns NA).
 R-matching edge cases: \code{sum(na.rm = TRUE)} on all-NA returns 0,

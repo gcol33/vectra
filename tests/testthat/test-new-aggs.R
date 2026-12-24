@@ -235,9 +235,9 @@ test_that("any/all follow R's three-valued NA logic", {
   on.exit(unlink(f))
   # a determining value wins over NA
   write_vtr(data.frame(b = c(TRUE, NA)), f)
-  expect_equal(collect(summarise(tbl(f), m = any(b)))$m, as.numeric(any(c(TRUE, NA))))
+  expect_equal(collect(summarise(tbl(f), m = any(b)))$m, any(c(TRUE, NA)))
   write_vtr(data.frame(b = c(FALSE, NA)), f)
-  expect_equal(collect(summarise(tbl(f), m = all(b)))$m, as.numeric(all(c(FALSE, NA))))
+  expect_equal(collect(summarise(tbl(f), m = all(b)))$m, all(c(FALSE, NA)))
   # NA only when the result is undetermined
   write_vtr(data.frame(b = c(FALSE, NA)), f)
   expect_true(is.na(collect(summarise(tbl(f), m = any(b)))$m))

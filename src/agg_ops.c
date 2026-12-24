@@ -631,14 +631,14 @@ VecArray agg_accum_finish(AggAccum *acc) {
     case AGG_ANY: {
         /* R: a TRUE determines the result even with NAs present; NA only when
            no TRUE was seen and an NA was. has_value == a TRUE was seen. */
-        VecArray arr = vec_array_alloc(VEC_DOUBLE, n);
+        VecArray arr = vec_array_alloc(VEC_BOOL, n);
         for (int64_t i = 0; i < n; i++) {
             if (acc->has_value[i]) {
-                vec_array_set_valid(&arr, i); arr.buf.dbl[i] = 1.0;
+                vec_array_set_valid(&arr, i); arr.buf.bln[i] = 1;
             } else if (acc->has_na && acc->has_na[i]) {
                 vec_array_set_null(&arr, i);
             } else {
-                vec_array_set_valid(&arr, i); arr.buf.dbl[i] = 0.0;
+                vec_array_set_valid(&arr, i); arr.buf.bln[i] = 0;
             }
         }
         return arr;
@@ -646,14 +646,14 @@ VecArray agg_accum_finish(AggAccum *acc) {
     case AGG_ALL: {
         /* R: a FALSE determines the result even with NAs present; NA only when
            no FALSE was seen and an NA was. has_value == 0 means a FALSE seen. */
-        VecArray arr = vec_array_alloc(VEC_DOUBLE, n);
+        VecArray arr = vec_array_alloc(VEC_BOOL, n);
         for (int64_t i = 0; i < n; i++) {
             if (!acc->has_value[i]) {
-                vec_array_set_valid(&arr, i); arr.buf.dbl[i] = 0.0;
+                vec_array_set_valid(&arr, i); arr.buf.bln[i] = 0;
             } else if (acc->has_na && acc->has_na[i]) {
                 vec_array_set_null(&arr, i);
             } else {
-                vec_array_set_valid(&arr, i); arr.buf.dbl[i] = 1.0;
+                vec_array_set_valid(&arr, i); arr.buf.bln[i] = 1;
             }
         }
         return arr;

@@ -37,9 +37,12 @@ static int64_t agg_holistic_budget(const GroupAggNode *ga, int64_t total) {
     return total / n_holistic;
 }
 
-/* Output column type of an aggregate. Every aggregate emits a double except
-   first()/last() on a string column, which preserve the string type. */
+/* Output column type of an aggregate: the type agg_accum_finish() returns.
+   any()/all() are logical, first()/last() on a string column keep the string
+   type, every other aggregate emits a double. */
 static VecType agg_output_type(AggKind kind, VecType input_type) {
+    if (kind == AGG_ANY || kind == AGG_ALL)
+        return VEC_BOOL;
     if ((kind == AGG_FIRST || kind == AGG_LAST) && input_type == VEC_STRING)
         return VEC_STRING;
     return VEC_DOUBLE;
