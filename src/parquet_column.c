@@ -1,6 +1,7 @@
 #include "parquet_column.h"
 #include "parquet_meta.h"
 #include "array.h"
+#include "coerce.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -576,10 +577,7 @@ static void append_text(const PqLeaf *L, const PqPhys *ph, StrBuf *sb) {
         n = snprintf(buf, sizeof(buf), "%lld", (long long)(uint32_t)ph->i);
         break;
     default: {
-        double d = phys_to_double(L, ph);
-        if (isnan(d)) n = snprintf(buf, sizeof(buf), "NaN");
-        else if (isinf(d)) n = snprintf(buf, sizeof(buf), d > 0 ? "Inf" : "-Inf");
-        else n = snprintf(buf, sizeof(buf), "%.15g", d);
+        n = vec_format_double(buf, sizeof(buf), phys_to_double(L, ph), 15);
         break;
     }
     }

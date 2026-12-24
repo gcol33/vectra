@@ -1,5 +1,6 @@
 #include "sql_scan.h"
 #include "array.h"
+#include "coerce.h"
 #include "batch.h"
 #include "schema.h"
 #include "error.h"
@@ -158,8 +159,8 @@ static VecBatch *sql_read_batch(SqlScanNode *sn) {
                             len = snprintf(buf, sizeof(buf), "%lld",
                                            (long long)sqlfmt_reader_int64(sn->reader, c));
                         else
-                            len = snprintf(buf, sizeof(buf), "%.17g",
-                                           sqlfmt_reader_double(sn->reader, c));
+                            len = vec_format_double(buf, sizeof(buf),
+                                                    sqlfmt_reader_double(sn->reader, c), 17);
                         if (len < 0) len = 0;
                         if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
                         char *copy = (char *)malloc((size_t)(len + 1));

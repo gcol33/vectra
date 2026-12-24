@@ -47,6 +47,13 @@ VecType vec_common_type(VecType a, VecType b) {
     return VEC_BOOL;
 }
 
+int vec_format_double(char *buf, size_t size, double v, int digits) {
+    if (isnan(v)) return snprintf(buf, size, "NaN");
+    if (isinf(v)) return snprintf(buf, size, v < 0 ? "-Inf" : "Inf");
+    if (v == 0)   return snprintf(buf, size, "0");
+    return snprintf(buf, size, "%.*g", digits, v);
+}
+
 VecArray *vec_coerce(const VecArray *arr, VecType target) {
     if (arr->type == target) {
         /* Copy */
@@ -222,16 +229,7 @@ VecArray *vec_coerce(const VecArray *arr, VecType target) {
             case VEC_INT16:  len = snprintf(numbuf, sizeof(numbuf), "%d", (int)arr->buf.i16[i]); break;
             case VEC_INT32:  len = snprintf(numbuf, sizeof(numbuf), "%d", (int)arr->buf.i32[i]); break;
             case VEC_INT64:  len = snprintf(numbuf, sizeof(numbuf), "%lld", (long long)arr->buf.i64[i]); break;
-            case VEC_DOUBLE: {
-                /* NA is handled by the validity check above; a genuine computed
-                   NaN/Inf must stringify as R does ("NaN"/"Inf"/"-Inf"), not the
-                   platform's lowercase "nan"/"inf" from %g. */
-                double dv = arr->buf.dbl[i];
-                if (isnan(dv))      len = snprintf(numbuf, sizeof(numbuf), "NaN");
-                else if (isinf(dv)) len = snprintf(numbuf, sizeof(numbuf), dv < 0 ? "-Inf" : "Inf");
-                else                len = snprintf(numbuf, sizeof(numbuf), "%.15g", dv);
-                break;
-            }
+            case VEC_DOUBLE: len = vec_format_double(numbuf, sizeof(numbuf), arr->buf.dbl[i], 15); break;
             default: break;
             }
             if (off + len > buf_cap) {

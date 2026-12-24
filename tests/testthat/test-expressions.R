@@ -472,3 +472,17 @@ test_that("a math function with the wrong number of arguments errors", {
   expect_error(tbl(f) |> mutate(y = sin(x, 2)) |> collect(), "one argument")
   expect_error(tbl(f) |> mutate(y = atan2(x)) |> collect(), "two arguments")
 })
+
+test_that("negative zero is written as 0", {
+  f <- tempfile(fileext = ".vtr")
+  on.exit(unlink(f))
+  write_vtr(data.frame(x = c(-0, 0, -0.5)), f)
+  r <- tbl(f) |>
+    mutate(s = as.character(x), p = paste(x, "k"), q = paste0(x * -1, "")) |>
+    collect()
+  expect_identical(r$s, c("0", "0", "-0.5"))
+  expect_identical(r$p, c("0 k", "0 k", "-0.5 k"))
+  expect_identical(r$q, c("0", "0", "0.5"))
+  expect_equal(tbl(f) |> group_by(k = as.character(x)) |> summarise(n = n()) |>
+                 collect() |> nrow(), 2)
+})
