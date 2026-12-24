@@ -736,6 +736,13 @@ static void gbuf_ensure(GrowBuf *g, int64_t need) {
     }
 }
 
+static void gbuf_append_str(GrowBuf *g, const char *str) {
+    int64_t n = (int64_t)strlen(str);
+    gbuf_ensure(g, n);
+    memcpy(g->data + g->len, str, (size_t)n);
+    g->len += n;
+}
+
 /* A finished B-tree page as its parent sees it: the page number and the
    largest rowid stored beneath it. */
 typedef struct {
@@ -896,6 +903,29 @@ static void flush_leaf_page(SqlfmtWriter *w, int64_t max_rowid) {
     w->next_page_no++;
 }
 
+/* Write `remaining` payload bytes as a chain of overflow pages at the end of
+   the file and return the number of the first page. */
+static uint32_t write_overflow_chain(SqlfmtWriter *w, const uint8_t *src,
+                                     int64_t remaining) {
+    const int64_t per_page = WRITER_PAGE_SIZE - 4;
+    uint32_t first = w->next_page_no;
+    uint8_t obuf[WRITER_PAGE_SIZE];
+    while (remaining > 0) {
+        int64_t chunk = remaining < per_page ? remaining : per_page;
+        memset(obuf, 0, WRITER_PAGE_SIZE);
+        uint32_t next = (remaining - chunk > 0) ? (w->next_page_no + 1) : 0;
+        write_be32(obuf, next);
+        memcpy(obuf + 4, src, (size_t)chunk);
+        int64_t offset = (int64_t)(w->next_page_no - 1) * WRITER_PAGE_SIZE;
+        SQLFMT_FSEEK64(w->fp, offset);
+        fwrite(obuf, 1, WRITER_PAGE_SIZE, w->fp);
+        w->next_page_no++;
+        src += chunk;
+        remaining -= chunk;
+    }
+    return first;
+}
+
 static void init_leaf_page(SqlfmtWriter *w) {
     memset(w->cur_page, 0, WRITER_PAGE_SIZE);
     w->cur_n_cells = 0;
@@ -995,26 +1025,9 @@ int sqlfmt_writer_insert(SqlfmtWriter *w) {
     int64_t local = sqlfmt_local_payload(usable, payload_size);
 
     uint32_t first_ovfl = 0;
-    if (local < payload_size) {
-        first_ovfl = w->next_page_no;
-        int64_t remaining = payload_size - local;
-        const uint8_t *src = rec.data + local;
-        uint8_t obuf[WRITER_PAGE_SIZE];
-        while (remaining > 0) {
-            int64_t chunk = remaining < (int64_t)(usable - 4)
-                                ? remaining : (int64_t)(usable - 4);
-            memset(obuf, 0, WRITER_PAGE_SIZE);
-            uint32_t next = (remaining - chunk > 0) ? (w->next_page_no + 1) : 0;
-            write_be32(obuf, next);
-            memcpy(obuf + 4, src, (size_t)chunk);
-            int64_t offset = (int64_t)(w->next_page_no - 1) * WRITER_PAGE_SIZE;
-            SQLFMT_FSEEK64(w->fp, offset);
-            fwrite(obuf, 1, WRITER_PAGE_SIZE, w->fp);
-            w->next_page_no++;
-            src += chunk;
-            remaining -= chunk;
-        }
-    }
+    if (local < payload_size)
+        first_ovfl = write_overflow_chain(w, rec.data + local,
+                                          payload_size - local);
 
     /* Build cell: payload_size(varint) + rowid(varint) + local payload
        + [first overflow page number (be32) when spilled]. */
@@ -1145,9 +1158,127 @@ void sqlfmt_writer_close(SqlfmtWriter *w) {
         if (owns_level) free(level);
     }
 
-    /* Build page 1: database header + sqlite_master leaf page */
+    /* Build the sqlite_master record:
+       (type="table", name=table_name, tbl_name=table_name,
+        rootpage=data_root, sql=create_sql) */
+    GrowBuf sql;
+    gbuf_init_w(&sql, 1024);
+    gbuf_append_str(&sql, "CREATE TABLE \"");
+    gbuf_append_str(&sql, w->table_name);
+    gbuf_append_str(&sql, "\" (");
+    for (int c = 0; c < w->n_cols; c++) {
+        gbuf_append_str(&sql, c > 0 ? ", \"" : "\"");
+        gbuf_append_str(&sql, w->col_names[c]);
+        gbuf_append_str(&sql, "\" ");
+        gbuf_append_str(&sql, w->col_types[c]);
+    }
+    gbuf_append_str(&sql, ")");
+
+    int64_t type_len = 5; /* "table" */
+    int64_t name_len = (int64_t)strlen(w->table_name);
+    int64_t sql_len = sql.len;
+
+    int st_rootpage;
+    if (data_root <= 127) st_rootpage = 1;
+    else if (data_root <= 32767) st_rootpage = 2;
+    else st_rootpage = 4;
+
+    /* Record header: its own size, then one serial type per field. The size
+       varint counts itself, so settle its width before writing it. */
+    uint8_t types_buf[5 * 9];
+    int types_len = 0;
+    types_len += write_varint(types_buf + types_len, 13 + 2 * type_len);
+    types_len += write_varint(types_buf + types_len, 13 + 2 * name_len);
+    types_len += write_varint(types_buf + types_len, 13 + 2 * name_len);
+    types_len += write_varint(types_buf + types_len, st_rootpage);
+    types_len += write_varint(types_buf + types_len, 13 + 2 * sql_len);
+    uint8_t size_buf[9];
+    int size_len = write_varint(size_buf, types_len + 1);
+    if (size_len > 1) size_len = write_varint(size_buf, types_len + size_len);
+
+    GrowBuf schema_rec;
+    gbuf_init_w(&schema_rec, 1024);
+    gbuf_ensure(&schema_rec, size_len + types_len + type_len + name_len * 2 +
+                8 + sql_len);
+    memcpy(schema_rec.data, size_buf, (size_t)size_len);
+    schema_rec.len = size_len;
+    memcpy(schema_rec.data + schema_rec.len, types_buf, (size_t)types_len);
+    schema_rec.len += types_len;
+
+    memcpy(schema_rec.data + schema_rec.len, "table", 5);
+    schema_rec.len += 5;
+    memcpy(schema_rec.data + schema_rec.len, w->table_name, (size_t)name_len);
+    schema_rec.len += name_len;
+    memcpy(schema_rec.data + schema_rec.len, w->table_name, (size_t)name_len);
+    schema_rec.len += name_len;
+    {
+        int n = (int)serial_type_len(st_rootpage);
+        int64_t val = (int64_t)data_root;
+        for (int i = n - 1; i >= 0; i--) {
+            schema_rec.data[schema_rec.len + i] = (uint8_t)(val & 0xFF);
+            val >>= 8;
+        }
+        schema_rec.len += n;
+    }
+    memcpy(schema_rec.data + schema_rec.len, sql.data, (size_t)sql_len);
+    schema_rec.len += sql_len;
+    free(sql.data);
+
+    /* Cell for sqlite_master: payload_size + rowid(=1) + local payload
+       + [first overflow page number when the record spills]. */
+    int64_t schema_local = sqlfmt_local_payload(WRITER_PAGE_SIZE, schema_rec.len);
+    uint32_t schema_ovfl = 0;
+    if (schema_local < schema_rec.len)
+        schema_ovfl = write_overflow_chain(w, schema_rec.data + schema_local,
+                                           schema_rec.len - schema_local);
+
+    uint8_t cell_hdr[18];
+    int cell_hdr_len = 0;
+    cell_hdr_len += write_varint(cell_hdr, schema_rec.len);
+    cell_hdr_len += write_varint(cell_hdr + cell_hdr_len, 1); /* rowid */
+    int cell_total = cell_hdr_len + (int)schema_local + (schema_ovfl ? 4 : 0);
+
+    /* Page 1 carries the 100-byte database header ahead of its B-tree header,
+       so it holds a smaller cell than any other leaf. A cell that does not fit
+       goes on a leaf of its own, and page 1 becomes an interior page whose
+       only child is that leaf. */
+    int on_page1 = cell_total <= WRITER_PAGE_SIZE - 100 - 8 - 2;
+    uint8_t schema_leaf[WRITER_PAGE_SIZE];
     uint8_t page1[WRITER_PAGE_SIZE];
     memset(page1, 0, WRITER_PAGE_SIZE);
+
+    uint8_t *cell_page = on_page1 ? page1 : schema_leaf;
+    int btree_off = on_page1 ? 100 : 0;
+    if (!on_page1) memset(schema_leaf, 0, WRITER_PAGE_SIZE);
+
+    int cell_at = WRITER_PAGE_SIZE - cell_total;
+    memcpy(cell_page + cell_at, cell_hdr, (size_t)cell_hdr_len);
+    memcpy(cell_page + cell_at + cell_hdr_len, schema_rec.data,
+           (size_t)schema_local);
+    if (schema_ovfl)
+        write_be32(cell_page + cell_at + cell_hdr_len + (int)schema_local,
+                   schema_ovfl);
+    free(schema_rec.data);
+
+    cell_page[btree_off] = 0x0D; /* leaf table B-tree */
+    write_be16(cell_page + btree_off + 1, 0); /* first freeblock */
+    write_be16(cell_page + btree_off + 3, 1); /* 1 cell */
+    write_be16(cell_page + btree_off + 5, (uint16_t)cell_at);
+    cell_page[btree_off + 7] = 0; /* fragmented bytes */
+    write_be16(cell_page + btree_off + 8, (uint16_t)cell_at); /* cell pointer */
+
+    if (!on_page1) {
+        uint32_t leaf_no = w->next_page_no++;
+        SQLFMT_FSEEK64(w->fp, (int64_t)(leaf_no - 1) * WRITER_PAGE_SIZE);
+        fwrite(schema_leaf, 1, WRITER_PAGE_SIZE, w->fp);
+
+        page1[100] = 0x05; /* interior table B-tree */
+        write_be16(page1 + 101, 0); /* first freeblock */
+        write_be16(page1 + 103, 0); /* no cells: the leaf is the right child */
+        write_be16(page1 + 105, WRITER_PAGE_SIZE);
+        page1[107] = 0; /* fragmented bytes */
+        write_be32(page1 + 108, leaf_no);
+    }
 
     /* Database header (first 100 bytes) */
     memcpy(page1, "SQLite format 3\000", 16);
@@ -1164,113 +1295,9 @@ void sqlfmt_writer_close(SqlfmtWriter *w) {
     write_be32(page1 + 56, 1); /* text encoding: UTF-8 */
     write_be32(page1 + 96, 3047000); /* SQLite version number (3.47.0) */
 
-    /* Build CREATE TABLE SQL string */
-    char create_sql[4096];
-    int pos = snprintf(create_sql, sizeof(create_sql),
-                       "CREATE TABLE \"%s\" (", w->table_name);
-    for (int c = 0; c < w->n_cols && pos < 4000; c++) {
-        if (c > 0) pos += snprintf(create_sql + pos,
-                                    sizeof(create_sql) - (size_t)pos, ", ");
-        pos += snprintf(create_sql + pos, sizeof(create_sql) - (size_t)pos,
-                        "\"%s\" %s", w->col_names[c], w->col_types[c]);
-    }
-    snprintf(create_sql + pos, sizeof(create_sql) - (size_t)pos, ")");
-
-    /* Build sqlite_master record:
-       (type="table", name=table_name, tbl_name=table_name,
-        rootpage=data_root, sql=create_sql) */
-    GrowBuf schema_rec;
-    gbuf_init_w(&schema_rec, 1024);
-
-    /* Compute serial types */
-    int type_len = 5; /* "table" */
-    int name_len = (int)strlen(w->table_name);
-    int sql_len = (int)strlen(create_sql);
-
-    int st_type = 13 + 2 * type_len;
-    int st_name = 13 + 2 * name_len;
-    int st_tblname = 13 + 2 * name_len;
-    int st_rootpage;
-    if (data_root == 0) st_rootpage = 8;
-    else if (data_root == 1) st_rootpage = 9;
-    else if (data_root <= 127) st_rootpage = 1;
-    else if (data_root <= 32767) st_rootpage = 2;
-    else st_rootpage = 4;
-    int st_sql = 13 + 2 * sql_len;
-
-    /* Header */
-    uint8_t hdr_buf[64];
-    int hdr_len = 0;
-    hdr_len++; /* reserve 1 byte for header size (usually fits in 1) */
-    hdr_len += write_varint(hdr_buf + hdr_len, st_type);
-    hdr_len += write_varint(hdr_buf + hdr_len, st_name);
-    hdr_len += write_varint(hdr_buf + hdr_len, st_tblname);
-    hdr_len += write_varint(hdr_buf + hdr_len, st_rootpage);
-    hdr_len += write_varint(hdr_buf + hdr_len, st_sql);
-    hdr_buf[0] = (uint8_t)hdr_len; /* header size (including this byte) */
-
-    gbuf_ensure(&schema_rec, hdr_len + type_len + name_len * 2 +
-                8 + sql_len + 64);
-    memcpy(schema_rec.data, hdr_buf, (size_t)hdr_len);
-    schema_rec.len = hdr_len;
-
-    /* Data: type */
-    memcpy(schema_rec.data + schema_rec.len, "table", 5);
-    schema_rec.len += 5;
-
-    /* Data: name */
-    memcpy(schema_rec.data + schema_rec.len, w->table_name, (size_t)name_len);
-    schema_rec.len += name_len;
-
-    /* Data: tbl_name */
-    memcpy(schema_rec.data + schema_rec.len, w->table_name, (size_t)name_len);
-    schema_rec.len += name_len;
-
-    /* Data: rootpage */
-    if (st_rootpage == 8 || st_rootpage == 9) {
-        /* zero-length */
-    } else {
-        int n = (int)serial_type_len(st_rootpage);
-        int64_t val = (int64_t)data_root;
-        for (int i = n - 1; i >= 0; i--) {
-            schema_rec.data[schema_rec.len + i] = (uint8_t)(val & 0xFF);
-            val >>= 8;
-        }
-        schema_rec.len += n;
-    }
-
-    /* Data: sql */
-    memcpy(schema_rec.data + schema_rec.len, create_sql, (size_t)sql_len);
-    schema_rec.len += sql_len;
-
-    /* Build cell for sqlite_master: payload_size + rowid(=1) + record */
-    uint8_t cell_hdr[18];
-    int cell_hdr_len = 0;
-    cell_hdr_len += write_varint(cell_hdr, schema_rec.len);
-    cell_hdr_len += write_varint(cell_hdr + cell_hdr_len, 1); /* rowid */
-
-    int cell_total = cell_hdr_len + (int)schema_rec.len;
-
-    /* Place the cell on page 1 (B-tree header at offset 100) */
-    int p1_content_end = WRITER_PAGE_SIZE - cell_total;
-    memcpy(page1 + p1_content_end, cell_hdr, (size_t)cell_hdr_len);
-    memcpy(page1 + p1_content_end + cell_hdr_len,
-           schema_rec.data, (size_t)schema_rec.len);
-
-    /* Page 1 B-tree header at offset 100 */
-    page1[100] = 0x0D; /* leaf table B-tree */
-    write_be16(page1 + 101, 0); /* first freeblock */
-    write_be16(page1 + 103, 1); /* 1 cell */
-    write_be16(page1 + 105, (uint16_t)p1_content_end);
-    page1[107] = 0; /* fragmented bytes */
-    /* Cell pointer at offset 108 */
-    write_be16(page1 + 108, (uint16_t)p1_content_end);
-
     /* Write page 1 */
     SQLFMT_FSEEK64(w->fp, 0);
     fwrite(page1, 1, WRITER_PAGE_SIZE, w->fp);
-
-    free(schema_rec.data);
 
     /* Clean up */
     fclose(w->fp);

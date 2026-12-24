@@ -174,3 +174,31 @@ test_that("write_sqlite writes a table of more leaf pages than one interior page
   hit <- DBI::dbGetQuery(con, "SELECT s FROM t WHERE rowid IN (1, 31234, 60000)")
   expect_equal(hit$s, df$s[c(1L, 31234L, 60000L)])
 })
+
+test_that("write_sqlite writes a schema record larger than the first page holds", {
+  skip_if_not_installed("RSQLite")
+  skip_if_not_installed("DBI")
+
+  wide <- function(n_cols, name_len) {
+    df <- as.data.frame(matrix(as.numeric(seq_len(n_cols * 3L)), nrow = 3L))
+    stem <- strrep("v", name_len - 4L)
+    names(df) <- sprintf("%s_%03d", stem, seq_len(n_cols))
+    df
+  }
+  check <- function(df) {
+    db <- tempfile(fileext = ".sqlite")
+    on.exit(unlink(db))
+    write_sqlite(df, db, "t")
+    con <- DBI::dbConnect(RSQLite::SQLite(), db)
+    on.exit(DBI::dbDisconnect(con), add = TRUE, after = FALSE)
+    expect_equal(DBI::dbGetQuery(con, "PRAGMA integrity_check")[[1]], "ok")
+    expect_equal(DBI::dbReadTable(con, "t"), df)
+    if (ncol(df) <= 64L)
+      expect_equal(as.data.frame(collect(tbl_sqlite(db, "t"))), df)
+  }
+
+  # CREATE TABLE statements from just under one page to well over it: the
+  # record fits on page 1, then needs a leaf of its own, then overflow pages.
+  for (name_len in c(40L, 50:56, 70L, 200L)) check(wide(64L, name_len))
+  check(wide(250L, 16L))
+})
