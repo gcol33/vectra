@@ -31,7 +31,10 @@ it, as \code{c("x_col" = "y_col")} or a single shared name. \code{NULL} (default
 tests every pair.}
 
 \item{type}{\code{"inner"} (default) keeps only overlapping pairs; \code{"left"}
-keeps every \code{x} row, filling \code{y} columns with \code{NA} where nothing overlaps.}
+keeps every \code{x} row, filling \code{y} columns with \code{NA} where nothing overlaps.
+A row whose \code{start} or \code{end} is \code{NA}, whose \code{start} is after its \code{end},
+or whose \code{by} key is \code{NA} has no interval and overlaps nothing: \code{"inner"}
+drops it, \code{"left"} returns it once with \code{NA} in the \code{y} columns.}
 
 \item{closed}{Logical. \code{TRUE} (default) counts intervals that touch at an
 endpoint as overlapping; \code{FALSE} requires a strictly positive overlap.}

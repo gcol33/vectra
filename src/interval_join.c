@@ -27,9 +27,10 @@
  *
  * Blocking: the sort key leads with the block column, so a block's intervals
  * are contiguous; the active sets are flushed at every block boundary, so a
- * probe never overlaps a build from a different block. A NA block key (or a NA
- * endpoint, or start > end, or a zero-length interval under strict overlap) is
- * dropped, matching the resident implementation.
+ * probe never overlaps a build from a different block. A row with a NA block
+ * key, a NA endpoint, start > end, or a zero-length interval under strict
+ * overlap has no interval and overlaps nothing: the inner join drops it, and
+ * the left join emits such a probe row once with NA build columns.
  */
 
 /* ------------------------------------------------------------------ */
@@ -106,8 +107,10 @@ typedef struct {
     int       done;
     int       start_col, end_col, block_col;
     int       closed;
-    /* current valid interval (skips NA / inverted / zero-length-strict rows) */
-    int64_t   phys;    /* physical row of the current interval */
+    int       keep_invalid;  /* stop at rows without an interval (valid = 0) */
+    /* current row; start/end/bkey are set only when it has an interval */
+    int64_t   phys;    /* physical row of the current row */
+    int       valid;
     double    start, end;
     const char *bkey; int64_t blen;  /* block key (NULL/0 when unblocked) */
 } IvCursor;
@@ -122,7 +125,30 @@ static int cursor_load(IvCursor *c) {
     return 1;
 }
 
-/* Advance the cursor to its next VALID interval (or done). */
+/* Whether the row has an interval the sweep can place; fills start, end and
+   the block key when it does. */
+static int cursor_read_interval(IvCursor *c, int64_t phys) {
+    const VecArray *s = &c->batch->columns[c->start_col];
+    const VecArray *e = &c->batch->columns[c->end_col];
+    if (!vec_array_is_valid(s, phys) || !vec_array_is_valid(e, phys)) return 0;
+    double a = iv_value(s, phys), b = iv_value(e, phys);
+    if (a != a || b != b) return 0;       /* NaN endpoint */
+    if (a > b) return 0;                  /* inverted */
+    if (!c->closed && a == b) return 0;   /* zero length, strict */
+    if (c->block_col >= 0) {
+        const VecArray *bl = &c->batch->columns[c->block_col];
+        if (!vec_array_is_valid(bl, phys)) return 0;  /* NA block */
+        c->bkey = bl->buf.str.data + bl->buf.str.offsets[phys];
+        c->blen = bl->buf.str.offsets[phys + 1] - bl->buf.str.offsets[phys];
+    } else {
+        c->bkey = NULL; c->blen = 0;
+    }
+    c->start = a; c->end = b;
+    return 1;
+}
+
+/* Advance the cursor to its next row with an interval (or done). With
+   keep_invalid it also stops at a row without one, flagged valid = 0. */
 static void cursor_advance(IvCursor *c) {
     while (1) {
         if (c->done) return;
@@ -132,21 +158,9 @@ static void cursor_advance(IvCursor *c) {
         }
         int64_t phys = vec_batch_physical_row(c->batch, c->li);
         c->li++;
-        const VecArray *s = &c->batch->columns[c->start_col];
-        const VecArray *e = &c->batch->columns[c->end_col];
-        if (!vec_array_is_valid(s, phys) || !vec_array_is_valid(e, phys)) continue;
-        double a = iv_value(s, phys), b = iv_value(e, phys);
-        if (a > b) continue;                 /* inverted */
-        if (!c->closed && a == b) continue;  /* zero length, strict */
-        if (c->block_col >= 0) {
-            const VecArray *bl = &c->batch->columns[c->block_col];
-            if (!vec_array_is_valid(bl, phys)) continue;  /* NA block */
-            c->bkey = bl->buf.str.data + bl->buf.str.offsets[phys];
-            c->blen = bl->buf.str.offsets[phys + 1] - bl->buf.str.offsets[phys];
-        } else {
-            c->bkey = NULL; c->blen = 0;
-        }
-        c->phys = phys; c->start = a; c->end = b;
+        c->valid = cursor_read_interval(c, phys);
+        if (!c->valid && !c->keep_invalid) continue;
+        c->phys = phys;
         return;
     }
 }
@@ -339,6 +353,7 @@ static VecBatch *interval_join_next_batch(VecNode *self) {
         sw->p.node = ij->probe_node; sw->p.start_col = ij->probe_start_col;
         sw->p.end_col = ij->probe_end_col; sw->p.block_col = ij->probe_block_col;
         sw->p.closed = ij->closed;
+        sw->p.keep_invalid = (ij->kind == IJOIN_LEFT);
         sw->b.node = ij->build_node; sw->b.start_col = ij->build_start_col;
         sw->b.end_col = ij->build_end_col; sw->b.block_col = ij->build_block_col;
         sw->b.closed = ij->closed;
@@ -349,7 +364,12 @@ static VecBatch *interval_join_next_batch(VecNode *self) {
     builders_init(ij, sw);
 
     while (!(sw->p.done && sw->b.done)) {
-        sweep_step(ij, sw);
+        if (!sw->p.done && !sw->p.valid) {
+            emit_pair(ij, sw, sw->p.batch->columns, sw->p.phys, NULL, 0);
+            cursor_advance(&sw->p);
+        } else {
+            sweep_step(ij, sw);
+        }
         if (sw->produced >= IV_EMIT_BATCH)
             return builders_finish(ij, sw);
     }

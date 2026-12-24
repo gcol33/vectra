@@ -56,6 +56,16 @@
   guessing days or seconds from the size of the value, so
   `select(t) |> mutate(h = hour(t))` on a `POSIXct` column near 1970 gave
   wrong parts. A computed column (`d + 1`) is numeric as before.
+* `fuzzy_join()`, `interval_join()`, `kmer()` (its `by` columns) and
+  `spatial_join()` return `Date`, `POSIXct` and factor columns with their
+  class as well; they came back as plain numbers or character. The spatial
+  verbs that hand each batch to sf (`spatial_map()`, `spatial_filter()`,
+  `spatial_clip()` and the others) now store such columns with their class
+  instead of converting them to character.
+* `interval_join(type = "left")` keeps the `x` rows that have no interval (a
+  `start` or `end` that is `NA`, a `start` after its `end`, an `NA` key in
+  `by`), with `NA` in the `y` columns, as its documentation says a left join
+  keeps every `x` row. They were dropped.
 * `bind_rows()` of factor columns whose levels differ returns a character
   column holding every value; it returned a factor with the first input's
   levels and `NA` for each value of the other inputs outside them. A full join

@@ -116,6 +116,37 @@ test_that("NA endpoints and inverted intervals are dropped", {
   expect_equal(sort(unique(res$.pi)), 1)  # only the valid probe overlaps
 })
 
+test_that("left join keeps probe rows that have no interval", {
+  # row 2: NA start, row 3: inverted, row 4: NA end, row 5: zero length
+  x <- data.frame(start = c(1, NA, 10, 3, 2), end = c(5, 8, 2, NA, 2))
+  y <- data.frame(start = c(0, NA), end = c(100, 50))
+
+  res <- join_pairs(x, y, type = "left")
+  res <- res[order(res$.pi), ]
+  expect_equal(res$.pi, 1:5)
+  expect_equal(res$.bi, c(1, NA, NA, NA, 1))
+  expect_equal(res$start, x$start)
+  expect_equal(res$end, x$end)
+
+  # under strict overlap the zero-length row has no interval either
+  strict <- join_pairs(x, y, type = "left", closed = FALSE)
+  strict <- strict[order(strict$.pi), ]
+  expect_equal(strict$.pi, 1:5)
+  expect_equal(strict$.bi, c(1, NA, NA, NA, NA))
+
+  # a NA key matches no group
+  x$g <- c("a", "a", "a", "a", NA)
+  y$g <- c("a", "a")
+  keyed <- join_pairs(x, y, by = "g", type = "left")
+  keyed <- keyed[order(keyed$.pi), ]
+  expect_equal(keyed$.pi, 1:5)
+  expect_equal(keyed$.bi, c(1, NA, NA, NA, NA))
+
+  # the inner join returns the matched rows of the left join
+  inner <- join_pairs(x, y, by = "g", type = "inner")
+  expect_equal(inner$.pi, 1)
+})
+
 test_that("multiple overlaps per probe are all returned", {
   x <- data.frame(start = 0, end = 100)
   y <- data.frame(start = c(10, 20, 30, 200), end = c(15, 25, 35, 300))

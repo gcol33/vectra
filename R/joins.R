@@ -432,6 +432,9 @@ fuzzy_join.vectra_node <- function(x, y, by, method = "dl", max_dist = 0.2,
 #'   tests every pair.
 #' @param type `"inner"` (default) keeps only overlapping pairs; `"left"`
 #'   keeps every `x` row, filling `y` columns with `NA` where nothing overlaps.
+#'   A row whose `start` or `end` is `NA`, whose `start` is after its `end`,
+#'   or whose `by` key is `NA` has no interval and overlaps nothing: `"inner"`
+#'   drops it, `"left"` returns it once with `NA` in the `y` columns.
 #' @param closed Logical. `TRUE` (default) counts intervals that touch at an
 #'   endpoint as overlapping; `FALSE` requires a strictly positive overlap.
 #' @param n_threads Integer. OpenMP threads for the per-group sweep. Default `4L`.
