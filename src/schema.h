@@ -29,6 +29,23 @@ int vec_annotation_is_factor(const char *ann);
    *len) and moves *pos past it, or NULL after the last one. */
 const char *vec_factor_next_level(const char **pos, int64_t *len);
 
+/* The levels of a factor, looked up by label: label[] in byte order, pos[i] the
+   1-based position of label[i] in the level list, which is the order R sorts a
+   factor by. label is NULL for a column that is no factor. */
+typedef struct {
+    char   **label;
+    int64_t *pos;
+    int64_t  n;
+} VecLevelTable;
+
+/* Table of a column's annotation. */
+VecLevelTable vec_level_table(const char *ann);
+VecLevelTable vec_level_table_copy(const VecLevelTable *t);
+void vec_level_table_free(VecLevelTable *t);
+
+/* Position of a string among the levels, or 0 when it is none of them. */
+int64_t vec_level_rank(const VecLevelTable *t, const char *s, int64_t len);
+
 /* Find column index by name, returns -1 if not found */
 int vec_schema_find_col(const VecSchema *schema, const char *name);
 

@@ -394,15 +394,6 @@ static char resolve_date_scale(const VecExpr *operand, const VecSchema *schema) 
     return 0;
 }
 
-typedef struct {
-    char   *level;
-    int64_t rank;
-} LevelEntry;
-
-static int level_entry_cmp(const void *a, const void *b) {
-    return strcmp(((const LevelEntry *)a)->level, ((const LevelEntry *)b)->level);
-}
-
 /* The level-rank expression of factor column `name`: its values as their
    1-based position in the level list, the order R sorts a factor by. */
 static VecExpr *level_rank_expr(const char *name, const VecSchema *schema) {
@@ -411,30 +402,11 @@ static VecExpr *level_rank_expr(const char *name, const VecSchema *schema) {
     if (!vec_annotation_is_factor(ann) || schema->col_types[idx] != VEC_STRING)
         vectra_error("column '%s' is not a factor", name);
 
-    int64_t n = 0, len;
-    const char *lev, *pos = ann;
-    while (vec_factor_next_level(&pos, &len)) n++;
-    LevelEntry *ent = (LevelEntry *)malloc((size_t)(n + 1) * sizeof(LevelEntry));
+    VecLevelTable levels = vec_level_table(ann);
     VecExpr *e = vec_expr_alloc(EXPR_LEVEL_RANK);
-    e->set_str = (char **)calloc((size_t)(n + 1), sizeof(char *));
-    e->set_i64 = (int64_t *)malloc((size_t)(n + 1) * sizeof(int64_t));
-    if (!ent || !e->set_str || !e->set_i64)
-        vectra_error("alloc failed for factor levels");
-    pos = ann;
-    for (int64_t i = 0; (lev = vec_factor_next_level(&pos, &len)) != NULL; i++) {
-        ent[i].level = (char *)malloc((size_t)len + 1);
-        if (!ent[i].level) vectra_error("alloc failed for factor levels");
-        memcpy(ent[i].level, lev, (size_t)len);
-        ent[i].level[len] = '\0';
-        ent[i].rank = i + 1;
-    }
-    qsort(ent, (size_t)n, sizeof(LevelEntry), level_entry_cmp);
-    for (int64_t i = 0; i < n; i++) {
-        e->set_str[i] = ent[i].level;
-        e->set_i64[i] = ent[i].rank;
-    }
-    free(ent);
-    e->n_set = n;
+    e->set_str = levels.label;
+    e->set_i64 = levels.pos;
+    e->n_set   = levels.n;
     e->operand = vec_expr_alloc(EXPR_COL_REF);
     e->operand->col_name = vec_strdup(name);
     e->operand->result_type = VEC_STRING;

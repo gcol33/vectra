@@ -37,17 +37,6 @@ static int64_t agg_holistic_budget(const GroupAggNode *ga, int64_t total) {
     return total / n_holistic;
 }
 
-/* Output column type of an aggregate: the type agg_accum_finish() returns.
-   any()/all() are logical, first()/last() on a string column keep the string
-   type, every other aggregate emits a double. */
-static VecType agg_output_type(AggKind kind, VecType input_type) {
-    if (kind == AGG_ANY || kind == AGG_ALL)
-        return VEC_BOOL;
-    if ((kind == AGG_FIRST || kind == AGG_LAST) && input_type == VEC_STRING)
-        return VEC_STRING;
-    return VEC_DOUBLE;
-}
-
 /* Resolve each aggregate's input column index and type in schema cs; n() has
    no input column (index -1, typed int64). */
 static void agg_resolve_inputs(const GroupAggNode *ga, const VecSchema *cs,
@@ -260,7 +249,8 @@ static void hagg_setup(HashAggNode *h) {
             sh->accums[a] = agg_accum_init(ga->agg_specs[a].kind,
                                            h->agg_types[a],
                                            ga->agg_specs[a].na_rm,
-                                           store_mem, ga->temp_dir);
+                                           store_mem, ga->temp_dir,
+                                           &ga->agg_specs[a].levels);
         sh->ht = vec_ht_create(64);
         key_arena_init(&sh->arena, ga->n_keys, h->key_types);
     }
@@ -687,6 +677,7 @@ static VecNode *hagg_partition_node(HashAggNode *h, int p) {
         specs[a].output_name = vec_strdup(ga->agg_specs[a].output_name);
         specs[a].input_col = ga->agg_specs[a].input_col
             ? vec_strdup(ga->agg_specs[a].input_col) : NULL;
+        specs[a].levels = vec_level_table_copy(&ga->agg_specs[a].levels);
     }
     GroupAggNode *sub = group_agg_create(scan, ga->n_keys, keys, ga->n_aggs,
                                          specs, ga->temp_dir, h->budget,
@@ -841,7 +832,8 @@ static void flush_group(const KeySnap *snap,
            group. Then reinitialize for the next group. */
         agg_accum_free(&accums[a]);
         accums[a] = agg_accum_init(agg_specs[a].kind, agg_types[a],
-                                    agg_specs[a].na_rm, mem_budget, temp_dir);
+                                    agg_specs[a].na_rm, mem_budget, temp_dir,
+                                    &agg_specs[a].levels);
         agg_accum_ensure(&accums[a], 1);
     }
 }
@@ -915,7 +907,8 @@ static SortedAggState *sagg_init(GroupAggNode *ga) {
     for (int a = 0; a < ga->n_aggs; a++) {
         st->accums[a] = agg_accum_init(ga->agg_specs[a].kind, st->agg_types[a],
                                        ga->agg_specs[a].na_rm,
-                                       st->store_mem, ga->temp_dir);
+                                       st->store_mem, ga->temp_dir,
+                                       &ga->agg_specs[a].levels);
         agg_accum_ensure(&st->accums[a], 1);
     }
 
@@ -1078,6 +1071,7 @@ static void group_agg_free(VecNode *self) {
     for (int a = 0; a < ga->n_aggs; a++) {
         free(ga->agg_specs[a].output_name);
         free(ga->agg_specs[a].input_col);
+        vec_level_table_free(&ga->agg_specs[a].levels);
     }
     free(ga->agg_specs);
     free(ga->temp_dir);
@@ -1165,6 +1159,11 @@ static GroupAggNode *group_agg_create(VecNode *child, int n_keys,
         if (agg_specs[a].kind != AGG_COUNT_STAR && agg_specs[a].input_col) {
             int ci = vec_schema_find_col(cs, agg_specs[a].input_col);
             if (ci >= 0) it = cs->col_types[ci];
+            /* The run files of a partition carry no annotations; its specs
+               come with their levels. */
+            if (ci >= 0 && it == VEC_STRING && !agg_specs[a].levels.label &&
+                (agg_specs[a].kind == AGG_MIN || agg_specs[a].kind == AGG_MAX))
+                agg_specs[a].levels = vec_level_table(cs->col_annotations[ci]);
         }
         out_types[n_keys + a] = agg_output_type(agg_specs[a].kind, it);
     }

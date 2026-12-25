@@ -164,6 +164,11 @@
   definition it wrote was invalid SQL and no SQLite client could open the file.
   `tbl_sqlite()` reads names with quotes and parentheses, and names longer than
   255 bytes.
+* `summarise()` computes `min()` and `max()` of a character column in the order
+  `arrange()` sorts it, and of a factor by its levels; the result keeps the
+  column's class. They returned `Inf` and `-Inf`. `sum()`, `mean()`, `sd()`,
+  `var()`, `median()`, `any()` and `all()` of text are an error; they returned
+  0, `FALSE` or an arbitrary number, and `mean()` crashed the session.
 
 # vectra 0.14.1
 

@@ -30,14 +30,20 @@ Aggregation is hash-based by default. When the engine detects it is
 advantageous, it switches to a sort-based path that can spill to disk,
 keeping memory bounded regardless of group count.
 
-\code{any()} and \code{all()} return a logical column; \code{first()} and \code{last()} keep a
-string column as strings; the other aggregates return doubles.
+\code{any()} and \code{all()} return a logical column; \code{first()}, \code{last()}, \code{min()} and
+\code{max()} keep a string column as strings; the other aggregates return doubles.
+
+\code{min()} and \code{max()} compare strings by their bytes, the order \code{\link[=arrange]{arrange()}}
+sorts them in, and the values of a factor by the order of its levels. Base R
+does the latter for an ordered factor only; vectra stores every factor with
+its level order. \code{sum()}, \code{mean()}, \code{sd()}, \code{var()}, \code{median()}, \code{any()} and
+\code{all()} of text are an error.
 
 All aggregation functions accept \code{na.rm = TRUE} to skip NA values.
 Without \code{na.rm}, any NA in a group poisons the result (returns NA).
 R-matching edge cases: \code{sum(na.rm = TRUE)} on all-NA returns 0,
 \code{mean(na.rm = TRUE)} on all-NA returns NaN, \code{min/max(na.rm = TRUE)} on
-all-NA returns Inf/-Inf with a warning.
+all-NA returns Inf/-Inf with a warning, or NA for a string column.
 
 This is a materializing operation.
 }

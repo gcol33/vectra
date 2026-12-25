@@ -1,5 +1,6 @@
 #include "expr.h"
 #include "array.h"
+#include "schema.h"
 #include "scalar_ops.h"
 #include "coerce.h"
 #include "error.h"
@@ -203,24 +204,6 @@ static inline uint64_t in_key_hash(uint64_t bits) {
     return bits * 0x00000100000001B3ULL ^ 0xcbf29ce484222325ULL;
 }
 
-/* 1-based position of a string among a factor's levels, or 0 when it is none of
-   them. expr->set_str holds the levels in byte order, expr->set_i64 the
-   position of each. */
-static int64_t level_rank(const VecExpr *expr, const char *s, int64_t len) {
-    int64_t lo = 0, hi = expr->n_set;
-    while (lo < hi) {
-        int64_t mid = lo + (hi - lo) / 2;
-        const char *lev = expr->set_str[mid];
-        int64_t llen = (int64_t)strlen(lev);
-        int64_t m = len < llen ? len : llen;
-        int cmp = m > 0 ? memcmp(s, lev, (size_t)m) : 0;
-        if (cmp == 0) cmp = (len > llen) - (len < llen);
-        if (cmp == 0) return expr->set_i64[mid];
-        if (cmp < 0) hi = mid; else lo = mid + 1;
-    }
-    return 0;
-}
-
 VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
                                 const VecBatch *batch) {
     switch (op) {
@@ -401,6 +384,7 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
         int64_t n = o->length;
         VecArray *out = (VecArray *)malloc(sizeof(VecArray));
         *out = vec_array_alloc(VEC_INT64, n);
+        VecLevelTable levels = { expr->set_str, expr->set_i64, expr->n_set };
         /* The chunk is a multiple of 8 rows, so no two threads write the same
            validity byte. */
         #ifdef _OPENMP
@@ -410,8 +394,8 @@ VecArray *vec_expr_eval_string(VecExprKind op, const VecExpr *expr,
             int64_t rank = 0;
             if (vec_array_is_valid(o, i)) {
                 int64_t so = o->buf.str.offsets[i];
-                rank = level_rank(expr, o->buf.str.data + so,
-                                  o->buf.str.offsets[i + 1] - so);
+                rank = vec_level_rank(&levels, o->buf.str.data + so,
+                                      o->buf.str.offsets[i + 1] - so);
             }
             if (rank == 0) { vec_array_set_null(out, i); continue; }
             vec_array_set_valid(out, i);

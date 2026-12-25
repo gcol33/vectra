@@ -10,6 +10,7 @@ typedef struct {
     AggKind  kind;
     char    *input_col;   /* NULL for count_star */
     int      na_rm;
+    VecLevelTable levels; /* min/max of a factor: its level order (owned) */
 } AggSpec;
 
 typedef struct {

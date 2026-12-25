@@ -32,10 +32,49 @@ static inline int64_t agg_get_i64(const VecArray *col, int64_t row) {
  *   mean: all-NA group -> NaN     (R: mean(c(NA,NA), na.rm=TRUE) is NaN)
  *   min:  all-NA group -> Inf     (R: min(c(NA,NA), na.rm=TRUE) == Inf)
  *   max:  all-NA group -> -Inf    (R: max(c(NA,NA), na.rm=TRUE) == -Inf)
+ *   min/max of strings: all-NA group -> NA (R: max(character()) is NA)
  */
 
+static int agg_is_extreme(AggKind kind) {
+    return kind == AGG_MIN || kind == AGG_MAX;
+}
+
+/* Aggregates that compute with their input and so have no value for a string. */
+static int agg_needs_numbers(AggKind kind) {
+    return kind == AGG_SUM || kind == AGG_MEAN || kind == AGG_VAR ||
+           kind == AGG_SD || kind == AGG_ANY || kind == AGG_ALL ||
+           kind == AGG_MEDIAN;
+}
+
+static const char *agg_kind_name(AggKind kind) {
+    switch (kind) {
+    case AGG_SUM:    return "sum";
+    case AGG_MEAN:   return "mean";
+    case AGG_MIN:    return "min";
+    case AGG_MAX:    return "max";
+    case AGG_VAR:    return "var";
+    case AGG_SD:     return "sd";
+    case AGG_ANY:    return "any";
+    case AGG_ALL:    return "all";
+    case AGG_MEDIAN: return "median";
+    default:         return "aggregate";
+    }
+}
+
+/* any()/all() are logical, first()/last()/min()/max() of strings are strings,
+   every other aggregate is a double. */
+VecType agg_output_type(AggKind kind, VecType input_type) {
+    if (kind == AGG_ANY || kind == AGG_ALL)
+        return VEC_BOOL;
+    if (input_type == VEC_STRING &&
+        (kind == AGG_FIRST || kind == AGG_LAST || agg_is_extreme(kind)))
+        return VEC_STRING;
+    return VEC_DOUBLE;
+}
+
 AggAccum agg_accum_init(AggKind kind, VecType input_type, int na_rm,
-                        int64_t mem_budget, const char *temp_dir) {
+                        int64_t mem_budget, const char *temp_dir,
+                        const VecLevelTable *levels) {
     AggAccum acc;
     memset(&acc, 0, sizeof(acc));
     acc.kind = kind;
@@ -46,11 +85,12 @@ AggAccum agg_accum_init(AggKind kind, VecType input_type, int na_rm,
     /* min()/max() have no logical read path; a logical column reduces to its
        0/1 integer values, matching R's min(c(TRUE, FALSE)) == 0. Other kinds
        keep the logical type (sum/mean/any/all read it directly). */
-    if (acc.input_type == VEC_BOOL && (kind == AGG_MIN || kind == AGG_MAX))
+    if (acc.input_type == VEC_BOOL && agg_is_extreme(kind))
         acc.input_type = VEC_INT64;
     acc.na_rm = na_rm;
     acc.mem_budget = mem_budget;
     acc.temp_dir = temp_dir;
+    acc.levels = levels;
     return acc;
 }
 
@@ -60,7 +100,7 @@ static void grow_has_na(AggAccum *acc, int64_t old_cap, int64_t new_cap) {
     memset(acc->has_na + old_cap, 0, (size_t)(new_cap - old_cap) * sizeof(int));
 }
 
-/* Per-group owned-string slots for string first()/last(). New slots start NULL
+/* Per-group owned-string slots for first()/last()/min()/max(). New slots start NULL
    so agg_accum_free can free each unconditionally. */
 static void grow_str_val(AggAccum *acc, int64_t old_cap, int64_t new_cap) {
     acc->str_val = (char **)realloc(acc->str_val, (size_t)new_cap * sizeof(char *));
@@ -71,7 +111,7 @@ static void grow_str_val(AggAccum *acc, int64_t old_cap, int64_t new_cap) {
 }
 
 /* Copy `slen` bytes from `src` into group g's owned slot, replacing any prior
-   value (used by last(); first() calls it once). */
+   value. */
 static void str_val_set(AggAccum *acc, int64_t g, const char *src, int64_t slen) {
     char *p = (char *)realloc(acc->str_val[g], (size_t)(slen > 0 ? slen : 1));
     if (!p) vectra_error("agg alloc failed");
@@ -79,6 +119,29 @@ static void str_val_set(AggAccum *acc, int64_t g, const char *src, int64_t slen)
     acc->str_bytes += slen - acc->str_len[g];
     acc->str_val[g] = p;
     acc->str_len[g] = slen;
+}
+
+/* Feed a string to the running min()/max() of group g. Strings compare by their
+   bytes, the order arrange() sorts them in; the values of a factor compare by
+   the position of their level. */
+static void agg_feed_extreme_str(AggAccum *acc, int64_t g, const char *s,
+                                 int64_t len) {
+    int by_level = acc->levels && acc->levels->label;
+    int64_t level = by_level ? vec_level_rank(acc->levels, s, len) : 0;
+    if (acc->has_value[g]) {
+        int cmp;
+        if (by_level) {
+            cmp = (level > acc->min_i64[g]) - (level < acc->min_i64[g]);
+        } else {
+            int64_t cur = acc->str_len[g], m = len < cur ? len : cur;
+            cmp = m > 0 ? memcmp(s, acc->str_val[g], (size_t)m) : 0;
+            if (cmp == 0) cmp = (len > cur) - (len < cur);
+        }
+        if (acc->kind == AGG_MIN ? cmp >= 0 : cmp <= 0) return;
+    }
+    str_val_set(acc, g, s, len);
+    acc->min_i64[g] = level;
+    acc->has_value[g] = 1;
 }
 
 void agg_accum_ensure(AggAccum *acc, int64_t n_groups) {
@@ -123,6 +186,10 @@ void agg_accum_ensure(AggAccum *acc, int64_t n_groups) {
             acc->min_dbl = (double *)realloc(acc->min_dbl, (size_t)new_cap * sizeof(double));
             acc->max_dbl = (double *)realloc(acc->max_dbl, (size_t)new_cap * sizeof(double));
             if (!acc->min_dbl || !acc->max_dbl) vectra_error("agg alloc failed");
+        } else if (acc->input_type == VEC_STRING) {
+            grow_str_val(acc, old_cap, new_cap);
+            acc->min_i64 = (int64_t *)realloc(acc->min_i64, (size_t)new_cap * sizeof(int64_t));
+            if (!acc->min_i64) vectra_error("agg alloc failed");
         } else {
             acc->min_i64 = (int64_t *)realloc(acc->min_i64, (size_t)new_cap * sizeof(int64_t));
             acc->max_i64 = (int64_t *)realloc(acc->max_i64, (size_t)new_cap * sizeof(int64_t));
@@ -228,6 +295,11 @@ void agg_accum_feed(AggAccum *acc, int64_t group_id,
                     const VecArray *col, int64_t row) {
     int is_valid = col ? vec_array_is_valid(col, row) : 0;
 
+    if (is_valid && acc->input_type == VEC_STRING && agg_needs_numbers(acc->kind)) {
+        acc->text_fed = 1;
+        return;
+    }
+
     switch (acc->kind) {
     case AGG_COUNT_STAR:
         acc->count[group_id]++;
@@ -271,6 +343,10 @@ void agg_accum_feed(AggAccum *acc, int64_t group_id,
                 acc->min_i64[group_id] = v;
                 acc->has_value[group_id] = 1;
             }
+        } else if (acc->input_type == VEC_STRING) {
+            int64_t so = col->buf.str.offsets[row];
+            agg_feed_extreme_str(acc, group_id, col->buf.str.data + so,
+                                 col->buf.str.offsets[row + 1] - so);
         }
         break;
     case AGG_MAX:
@@ -291,6 +367,10 @@ void agg_accum_feed(AggAccum *acc, int64_t group_id,
                 acc->max_i64[group_id] = v;
                 acc->has_value[group_id] = 1;
             }
+        } else if (acc->input_type == VEC_STRING) {
+            int64_t so = col->buf.str.offsets[row];
+            agg_feed_extreme_str(acc, group_id, col->buf.str.data + so,
+                                 col->buf.str.offsets[row + 1] - so);
         }
         break;
     case AGG_VAR:
@@ -444,7 +524,7 @@ void agg_accum_feed(AggAccum *acc, int64_t group_id,
     }
 }
 
-/* Build a VEC_STRING result for string first()/last(). A group is NA when it
+/* Build a VEC_STRING result for first()/last()/min()/max(). A group is NA when it
    captured an NA element (has_na) or nothing was captured (present[i] == 0);
    otherwise it emits the group's owned byte slot (possibly empty). */
 static VecArray agg_finish_string(AggAccum *acc, const int *present) {
@@ -478,6 +558,17 @@ static VecArray agg_finish_string(AggAccum *acc, const int *present) {
 
 VecArray agg_accum_finish(AggAccum *acc) {
     int64_t n = acc->n_groups;
+
+    if (acc->text_fed)
+        vectra_error("summarise: %s() needs a numeric or logical column, not text",
+                     agg_kind_name(acc->kind));
+    if (acc->input_type == VEC_STRING && agg_is_extreme(acc->kind)) {
+        for (int64_t i = 0; i < n; i++)
+            if (!acc->has_na[i] && !acc->has_value[i])
+                Rf_warning("no non-missing arguments to %s; returning NA",
+                           agg_kind_name(acc->kind));
+        return agg_finish_string(acc, acc->has_value);
+    }
 
     switch (acc->kind) {
     case AGG_COUNT:
@@ -690,7 +781,8 @@ VecArray agg_accum_finish(AggAccum *acc) {
 
 int agg_accum_feed_allocates(AggKind kind, VecType input_type) {
     if (kind == AGG_MEDIAN || kind == AGG_N_DISTINCT) return 1;
-    return (kind == AGG_FIRST || kind == AGG_LAST) && input_type == VEC_STRING;
+    return input_type == VEC_STRING &&
+           (kind == AGG_FIRST || kind == AGG_LAST || agg_is_extreme(kind));
 }
 
 /* Grow capacity to at least cap groups without changing n_groups, so later

@@ -151,14 +151,20 @@ group_by.vectra_node <- function(.data, ..., .add = FALSE) {
 #' advantageous, it switches to a sort-based path that can spill to disk,
 #' keeping memory bounded regardless of group count.
 #'
-#' `any()` and `all()` return a logical column; `first()` and `last()` keep a
-#' string column as strings; the other aggregates return doubles.
+#' `any()` and `all()` return a logical column; `first()`, `last()`, `min()` and
+#' `max()` keep a string column as strings; the other aggregates return doubles.
+#'
+#' `min()` and `max()` compare strings by their bytes, the order [arrange()]
+#' sorts them in, and the values of a factor by the order of its levels. Base R
+#' does the latter for an ordered factor only; vectra stores every factor with
+#' its level order. `sum()`, `mean()`, `sd()`, `var()`, `median()`, `any()` and
+#' `all()` of text are an error.
 #'
 #' All aggregation functions accept `na.rm = TRUE` to skip NA values.
 #' Without `na.rm`, any NA in a group poisons the result (returns NA).
 #' R-matching edge cases: `sum(na.rm = TRUE)` on all-NA returns 0,
 #' `mean(na.rm = TRUE)` on all-NA returns NaN, `min/max(na.rm = TRUE)` on
-#' all-NA returns Inf/-Inf with a warning.
+#' all-NA returns Inf/-Inf with a warning, or NA for a string column.
 #'
 #' This is a materializing operation.
 #'

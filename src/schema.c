@@ -168,6 +168,86 @@ const char *vec_factor_next_level(const char **pos, int64_t *len) {
     return p;
 }
 
+typedef struct {
+    char   *label;
+    int64_t pos;
+} LevelEntry;
+
+static int level_entry_cmp(const void *a, const void *b) {
+    return strcmp(((const LevelEntry *)a)->label, ((const LevelEntry *)b)->label);
+}
+
+static VecLevelTable level_table_alloc(int64_t n) {
+    VecLevelTable t;
+    t.label = (char **)calloc((size_t)(n + 1), sizeof(char *));
+    t.pos   = (int64_t *)malloc((size_t)(n + 1) * sizeof(int64_t));
+    t.n     = n;
+    if (!t.label || !t.pos) vectra_error("alloc failed for factor levels");
+    return t;
+}
+
+VecLevelTable vec_level_table(const char *ann) {
+    VecLevelTable t = { NULL, NULL, 0 };
+    if (!vec_annotation_is_factor(ann)) return t;
+
+    int64_t n = 0, len;
+    const char *lev, *at = ann;
+    while (vec_factor_next_level(&at, &len)) n++;
+    LevelEntry *ent = (LevelEntry *)malloc((size_t)(n + 1) * sizeof(LevelEntry));
+    if (!ent) vectra_error("alloc failed for factor levels");
+    at = ann;
+    for (int64_t i = 0; (lev = vec_factor_next_level(&at, &len)) != NULL; i++) {
+        ent[i].label = (char *)malloc((size_t)len + 1);
+        if (!ent[i].label) vectra_error("alloc failed for factor levels");
+        memcpy(ent[i].label, lev, (size_t)len);
+        ent[i].label[len] = '\0';
+        ent[i].pos = i + 1;
+    }
+    qsort(ent, (size_t)n, sizeof(LevelEntry), level_entry_cmp);
+    t = level_table_alloc(n);
+    for (int64_t i = 0; i < n; i++) {
+        t.label[i] = ent[i].label;
+        t.pos[i]   = ent[i].pos;
+    }
+    free(ent);
+    return t;
+}
+
+VecLevelTable vec_level_table_copy(const VecLevelTable *t) {
+    if (!t->label) return *t;
+    VecLevelTable out = level_table_alloc(t->n);
+    for (int64_t i = 0; i < t->n; i++) {
+        out.label[i] = vec_strdup(t->label[i]);
+        out.pos[i]   = t->pos[i];
+    }
+    return out;
+}
+
+void vec_level_table_free(VecLevelTable *t) {
+    if (t->label)
+        for (int64_t i = 0; i < t->n; i++) free(t->label[i]);
+    free(t->label);
+    free(t->pos);
+    t->label = NULL;
+    t->pos = NULL;
+    t->n = 0;
+}
+
+int64_t vec_level_rank(const VecLevelTable *t, const char *s, int64_t len) {
+    int64_t lo = 0, hi = t->n;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        const char *lev = t->label[mid];
+        int64_t llen = (int64_t)strlen(lev);
+        int64_t m = len < llen ? len : llen;
+        int cmp = m > 0 ? memcmp(s, lev, (size_t)m) : 0;
+        if (cmp == 0) cmp = (len > llen) - (len < llen);
+        if (cmp == 0) return t->pos[mid];
+        if (cmp < 0) hi = mid; else lo = mid + 1;
+    }
+    return 0;
+}
+
 int vec_schema_find_col(const VecSchema *schema, const char *name) {
     for (int i = 0; i < schema->n_cols; i++) {
         if (strcmp(schema->col_names[i], name) == 0)
