@@ -65,12 +65,22 @@ void sqlfmt_writer_bind_double(SqlfmtWriter *w, int col, double val);
 void sqlfmt_writer_bind_text(SqlfmtWriter *w, int col,
                               const char *text, int len);
 
-/* Write the current row. Returns 0 on success. */
+/* Write the current row. Returns 0 on success, -1 on error. An error is final:
+   every later call fails too, and sqlfmt_writer_errmsg() describes the first
+   one. A failed bind is reported by the insert after it. */
 int sqlfmt_writer_insert(SqlfmtWriter *w);
 
 const char *sqlfmt_writer_errmsg(SqlfmtWriter *w);
 
-/* Finalize: build B-tree structure and close. */
+/* Complete the database: B-tree structure, schema and header. The file is a
+   valid database only after this returned 0. */
+int sqlfmt_writer_finish(SqlfmtWriter *w);
+
+/* Release the writer, finished or not. */
 void sqlfmt_writer_close(SqlfmtWriter *w);
+
+/* For the tests: make the `at`-th allocation from now on fail (0: none).
+   Returns the number of allocations made since the previous call. */
+int64_t sqlfmt_writer_fail_alloc(int64_t at);
 
 #endif /* VECTRA_SQLITE_FORMAT_H */

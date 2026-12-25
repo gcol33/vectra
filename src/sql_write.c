@@ -3,6 +3,7 @@
 #include "array.h"
 #include "batch.h"
 #include "error.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,15 @@ static const char *vectype_to_sqltype(VecType t) {
     case VEC_STRING: return "TEXT";
     }
     return "TEXT";
+}
+
+/* Release the writer and raise its error. */
+static void sql_write_failed(SqlfmtWriter *writer) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "%s",
+             writer ? sqlfmt_writer_errmsg(writer) : "out of memory");
+    sqlfmt_writer_close(writer);
+    vectra_error("write_sqlite failed: %s", msg);
 }
 
 void sql_write_node(VecNode *node, const char *path, const char *table_name) {
@@ -34,10 +44,8 @@ void sql_write_node(VecNode *node, const char *path, const char *table_name) {
 
     SqlfmtWriter *writer = NULL;
     if (sqlfmt_writer_create(path, table_name, n_cols,
-                              col_names, col_types, &writer) != 0) {
-        const char *msg = writer ? sqlfmt_writer_errmsg(writer) : "unknown";
-        vectra_error("SQLite create failed: %s", msg);
-    }
+                              col_names, col_types, &writer) != 0)
+        sql_write_failed(writer);
 
     VecBatch *batch;
     while ((batch = node->next_batch(node)) != NULL) {
@@ -82,10 +90,15 @@ void sql_write_node(VecNode *node, const char *path, const char *table_name) {
                 }
                 }
             }
-            sqlfmt_writer_insert(writer);
+            if (sqlfmt_writer_insert(writer) != 0) {
+                vec_batch_free(batch);
+                sql_write_failed(writer);
+            }
         }
         vec_batch_free(batch);
     }
 
+    if (sqlfmt_writer_finish(writer) != 0)
+        sql_write_failed(writer);
     sqlfmt_writer_close(writer);
 }

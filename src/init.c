@@ -151,6 +151,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"C_csv_scan_node", (DL_FUNC) &C_csv_scan_node,  6},
     {"C_sql_scan_node", (DL_FUNC) &C_sql_scan_node,  3},
     {"C_write_sqlite",  (DL_FUNC) &C_write_sqlite,   3},
+    {"C_sqlite_fail_alloc", (DL_FUNC) &C_sqlite_fail_alloc, 1},
     {"C_tiff_scan_node", (DL_FUNC) &C_tiff_scan_node, 2},
     {"C_fasta_scan_node", (DL_FUNC) &C_fasta_scan_node, 4},
     {"C_bed_scan_node", (DL_FUNC) &C_bed_scan_node, 3},

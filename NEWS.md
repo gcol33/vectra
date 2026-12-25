@@ -158,6 +158,12 @@
 * A grouped `slice_max()` returned rows with a missing `order_by` before the
   largest values when `n > 1` or `with_ties = TRUE`. They come last now, as in
   the ungrouped case.
+* `write_sqlite()` raises an error when memory runs out or a write fails, for
+  example on a full disk. It returned normally and left a damaged file.
+* `write_sqlite()` accepts a double quote in a table or column name; the
+  definition it wrote was invalid SQL and no SQLite client could open the file.
+  `tbl_sqlite()` reads names with quotes and parentheses, and names longer than
+  255 bytes.
 
 # vectra 0.14.1
 

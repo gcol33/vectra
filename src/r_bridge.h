@@ -36,6 +36,7 @@ SEXP C_csv_scan_node(SEXP path, SEXP batch_size, SEXP delim, SEXP guess_max,
                      SEXP ct_names, SEXP ct_types);
 SEXP C_sql_scan_node(SEXP path, SEXP table, SEXP batch_size);
 SEXP C_write_sqlite(SEXP node_xptr, SEXP path, SEXP table_name);
+SEXP C_sqlite_fail_alloc(SEXP at);
 SEXP C_tiff_scan_node(SEXP path, SEXP batch_size);
 SEXP C_fasta_scan_node(SEXP path, SEXP batch_size, SEXP is_fastq, SEXP quiet);
 SEXP C_bed_scan_node(SEXP path, SEXP batch_size, SEXP quiet);

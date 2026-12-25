@@ -202,3 +202,61 @@ test_that("write_sqlite writes a schema record larger than the first page holds"
   for (name_len in c(40L, 50:56, 70L, 200L)) check(wide(64L, name_len))
   check(wide(250L, 16L))
 })
+
+test_that("table and column names may hold quotes, commas and parentheses", {
+  df <- data.frame(a = 1:2, b = c("x", "y"), c = c(0.5, 1.5), d = 3:4)
+  names(df) <- c("he said \"x\", (y)", "\"", "it's [here]`", strrep("long\"", 80))
+  tab <- "my \"t\" (1)"
+  db <- tempfile(fileext = ".sqlite")
+  on.exit(unlink(db))
+  write_sqlite(df, db, tab)
+  expect_equal(as.data.frame(collect(tbl_sqlite(db, tab))), df)
+
+  skip_if_not_installed("RSQLite")
+  skip_if_not_installed("DBI")
+  con <- DBI::dbConnect(RSQLite::SQLite(), db)
+  on.exit(DBI::dbDisconnect(con), add = TRUE, after = FALSE)
+  expect_equal(DBI::dbListTables(con), tab)
+  expect_equal(DBI::dbReadTable(con, tab, check.names = FALSE), df)
+})
+
+test_that("tbl_sqlite reads every way SQLite quotes a name", {
+  skip_if_not_installed("RSQLite")
+  skip_if_not_installed("DBI")
+  db <- tempfile(fileext = ".sqlite")
+  con <- DBI::dbConnect(RSQLite::SQLite(), db)
+  on.exit({ DBI::dbDisconnect(con); unlink(db) })
+  DBI::dbExecute(con, paste0(
+    "CREATE TABLE \"t (\"\"1\"\")\" (plain INTEGER, \"a \"\"b\"\"\" TEXT,\n",
+    "  `c ``d` REAL, [e, f] DECIMAL(10, 2) DEFAULT 1, last TEXT DEFAULT ')')"))
+  DBI::dbExecute(con, "INSERT INTO \"t (\"\"1\"\")\" VALUES (1, 'x', 2.5, 3, 'z')")
+  r <- collect(tbl_sqlite(db, "t (\"1\")"))
+  expect_identical(names(r), c("plain", "a \"b\"", "c `d", "e, f", "last"))
+  expect_equal(r$last, "z")
+  expect_equal(r[["c `d"]], 2.5)
+})
+
+test_that("write_sqlite raises an error when memory runs out at any point", {
+  # Rows of about 1 kB fill more than 64 leaves, so the leaf list grows and the
+  # tree gets an interior page.
+  df <- data.frame(id = 1:300, s = strrep(c("a", "bc"), 600))
+  db <- tempfile(fileext = ".sqlite")
+  fail_alloc <- function(at) .Call(vectra:::C_sqlite_fail_alloc, at)
+  on.exit({ fail_alloc(0); unlink(db) })
+
+  fail_alloc(0)
+  write_sqlite(df, db, "t")
+  made <- fail_alloc(0)
+  expect_gt(made, 8)
+  expect_equal(as.data.frame(collect(tbl_sqlite(db, "t"))), df)
+  for (at in seq_len(made)) {
+    fail_alloc(at)
+    expect_error(write_sqlite(df, db, "t"), "out of memory", info = at)
+    expect_error(tbl_sqlite(db, "t"), "SQLite open failed", info = at)
+  }
+})
+
+test_that("write_sqlite raises an error when the disk is full", {
+  skip_if_not(file.exists("/dev/full"))
+  expect_error(write_sqlite(mtcars, "/dev/full", "t"), "write_sqlite failed")
+})

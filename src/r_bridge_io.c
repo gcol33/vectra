@@ -8,6 +8,7 @@
 #include "parquet_scan.h"
 #include "sql_scan.h"
 #include "sql_write.h"
+#include "sqlite_format.h"
 #include "tiff_format.h"
 #include "tiff_scan.h"
 #include "tiff_write.h"
@@ -206,6 +207,11 @@ SEXP C_write_csv(SEXP node_xptr, SEXP path_sexp) {
 SEXP C_write_sqlite(SEXP node_xptr, SEXP path_sexp, SEXP table_sexp) {
     const char *table = CHAR(STRING_ELT(table_sexp, 0));
     return write_node_dispatch(node_xptr, path_sexp, sql_writer, (void *)table);
+}
+
+SEXP C_sqlite_fail_alloc(SEXP at_sexp) {
+    return Rf_ScalarReal((double)sqlfmt_writer_fail_alloc(
+        (int64_t)Rf_asReal(at_sexp)));
 }
 
 SEXP C_write_tiff(SEXP node_xptr, SEXP path_sexp, SEXP compress_sexp) {
